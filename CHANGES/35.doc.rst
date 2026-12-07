@@ -1,0 +1,2 @@
+Documented ``per_domain`` of ``RateLimitMiddleware`` as keyword-only and the digest middleware as accepting any fixed-length :mod:`hashlib` algorithm
+-- by :user:`rodrigobnogueira`.
