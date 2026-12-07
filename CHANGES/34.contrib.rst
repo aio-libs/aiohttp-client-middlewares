@@ -1,0 +1,2 @@
+Set ``asyncio_default_fixture_loop_scope`` so the test suite runs under pytest 9.2
+-- by :user:`rodrigobnogueira`.
