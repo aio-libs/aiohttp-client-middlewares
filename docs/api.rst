@@ -19,9 +19,9 @@ Digest authentication
 
    This middleware implements HTTP Digest Authentication according to
    :rfc:`7616`. It supports both ``auth`` and ``auth-int`` quality of
-   protection (qop) modes and any fixed-length hash algorithm available in
-   :mod:`hashlib`, for example MD5, SHA, SHA-256, SHA-512, SHA-512-256 and
-   their ``-SESS`` session variants.
+   protection (qop) modes and the fixed-length hash algorithms that OpenSSL
+   provides through :mod:`hashlib`, for example MD5, SHA, SHA-256, SHA-512,
+   SHA-512-256 and SHA3-256, with their ``-SESS`` session variants.
 
    It automatically handles the digest authentication handshake by:
 

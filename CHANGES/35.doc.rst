@@ -1,2 +1,2 @@
-Documented ``per_domain`` of ``RateLimitMiddleware`` as keyword-only and the digest middleware as accepting any fixed-length :mod:`hashlib` algorithm
+Documented ``per_domain`` of ``RateLimitMiddleware`` as keyword-only and the digest middleware as accepting the fixed-length hash algorithms that OpenSSL provides through :mod:`hashlib`
 -- by :user:`rodrigobnogueira`.

@@ -2,10 +2,11 @@
 Digest authentication middleware for aiohttp client.
 
 This middleware implements HTTP Digest Authentication according to RFC 7616,
-providing a more secure alternative to Basic Authentication. It supports any
-hash algorithm available in :mod:`hashlib` -- including MD5, SHA, SHA-256,
-SHA-512, SHA-512-256 and their session variants -- as well as both 'auth' and
-'auth-int' quality of protection (qop) options.
+providing a more secure alternative to Basic Authentication. It supports the
+fixed-length hash algorithms that OpenSSL provides through :mod:`hashlib` --
+including MD5, SHA, SHA-256, SHA-512, SHA-512-256, SHA3-256 and their session
+variants -- as well as both 'auth' and 'auth-int' quality of protection (qop)
+options.
 """
 
 import hashlib
@@ -163,8 +164,9 @@ class DigestAuthMiddleware:
 
     Features:
     - Handles all aspects of Digest authentication handshake automatically
-    - Supports any hash algorithm available in :mod:`hashlib`, e.g. MD5,
-      SHA, SHA-256, SHA-512, SHA-512-256 and their -SESS session variants
+    - Supports the fixed-length hash algorithms that OpenSSL provides
+      through :mod:`hashlib`, e.g. MD5, SHA, SHA-256, SHA-512, SHA-512-256,
+      SHA3-256 and their -SESS session variants
     - Supports 'auth' and 'auth-int' quality of protection modes
     - Properly handles quoted strings and parameter parsing
     - Includes replay attack protection with client nonce count tracking
