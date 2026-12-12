@@ -134,7 +134,7 @@ class RateLimiter(ABC):
 class TokenBucket(RateLimiter):
     """Token bucket: tokens accrue at ``rate`` per second, capped at ``burst``.
 
-    ``acquire`` takes one token immediately and returns the delay the caller
+    :meth:`acquire` takes one token immediately and returns the delay the caller
     must sleep before sending; the count may go negative, which is what
     queues callers up (each successive over-limit acquire owes one more
     interval).
@@ -207,9 +207,10 @@ class RateLimitMiddleware:
     For :class:`TokenBucket`, cancellation is the one exception to arrival
     order: a handed-back slot frees capacity that queued callers have already
     been given fixed delays against, so two of them can briefly send in the
-    same instant. When :mod:`aiohttp` exposes the request's timeout
-    (:mod:`aiohttp` 3.15 and newer), a wait that would exceed it fails immediately with
-    :exc:`asyncio.TimeoutError` instead of sleeping toward a guaranteed timeout.
+    same instant. When :mod:`aiohttp` exposes the request's total timeout
+    (:mod:`aiohttp` 3.15 and newer), a wait that would exceed it fails
+    immediately with :exc:`asyncio.TimeoutError` instead of sleeping toward a
+    guaranteed timeout.
 
     Middleware order matters: middlewares listed earlier wrap the ones listed
     later, and a middleware that retries internally (for example,

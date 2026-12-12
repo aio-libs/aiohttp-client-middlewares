@@ -161,6 +161,8 @@ class DigestAuthMiddleware:
     :param password: The password.
     :param preemptive: Send credentials with later requests to the same
         protection space without waiting for a 401 challenge.
+    :raises ValueError: if ``login`` or ``password`` is ``None``, or ``login``
+        contains ``:`` (:rfc:`1945` Section 11.1).
 
     This middleware implements HTTP Digest Authentication according to
     :rfc:`7616`. It supports both ``auth`` and ``auth-int`` quality of
@@ -173,23 +175,25 @@ class DigestAuthMiddleware:
     - Parsing 401 Unauthorized responses with ``WWW-Authenticate: Digest``
       headers.
     - Generating the appropriate ``Authorization: Digest`` header on retry.
-    - Maintaining nonce counts and challenge data per request, which
-      protects against replay.
+    - Keeping the latest challenge and a nonce count (``nc``) across
+      requests, incremented while the server reuses a nonce, so the server
+      can detect replayed requests.
     - Reusing authentication credentials for subsequent requests to the same
       protection space when ``preemptive=True`` (following :rfc:`7616`
       Section 3.6).
 
     **Preemptive authentication**
 
-    By default (``preemptive=True``) the middleware remembers successful
-    authentication challenges and automatically includes the ``Authorization``
+    By default (``preemptive=True``) the middleware remembers the latest
+    authentication challenge and automatically includes the ``Authorization``
     header in subsequent requests to the same protection space. This avoids an
     extra round trip and matches how modern web browsers handle digest
     authentication.
 
-    If the server rejects the nonce as expired (a second 401, typically with
-    ``stale=true``), the middleware reissues the request once using the
-    refreshed challenge.
+    Each request is retried at most once after a 401 Digest challenge. When
+    a preemptively authenticated request is rejected, typically with
+    ``stale=true`` because its nonce expired, that retry uses the new
+    challenge. A 401 on the retry is returned to the caller.
 
     To disable preemptive authentication and require a 401 challenge for every
     request, set ``preemptive=False``::
