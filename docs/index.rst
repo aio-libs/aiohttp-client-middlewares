@@ -1,5 +1,5 @@
-aiohttp-client-middlewares
-==========================
+:brand:`aiohttp-client-middlewares`
+===================================
 
 Reusable client middlewares for :mod:`aiohttp`.
 
@@ -20,8 +20,8 @@ Installation
    $ pip install aiohttp-client-middlewares
 
 
-Quickstart
-----------
+Quick start
+-----------
 
 Attach one or more middlewares to a session through the ``middlewares``
 argument. HTTP Digest authentication:

@@ -58,7 +58,11 @@ Building the documentation
 
 .. code-block:: console
 
-   $ sphinx-build -b html docs docs/_build/html
+   $ make doc
+
+``make doc-spelling`` spell-checks the documentation. It needs the Enchant
+library and an English dictionary from the system, for example
+``apt install libenchant-2-2 hunspell-en-us`` or ``brew install enchant``.
 
 
 Adding a changelog fragment

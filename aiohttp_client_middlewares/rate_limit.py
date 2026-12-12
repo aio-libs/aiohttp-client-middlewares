@@ -20,7 +20,7 @@ from aiohttp import ClientHandlerType, ClientRequest, ClientResponse, ClientTime
 class RateLimiter(ABC):
     """Base class for rate-limit algorithms.
 
-    Implementations provide an async :meth:`acquire` and a synchronous
+    Implementations provide an ``async`` :meth:`acquire` and a synchronous
     :meth:`clone`. The sleeping, timeout and post-reservation cancellation
     logic lives in :meth:`wait`, shared by every algorithm, so reserving a
     slot may perform I/O of its own -- against Redis or a database, say.
@@ -29,7 +29,7 @@ class RateLimiter(ABC):
     its own responsibility; once it returns, :meth:`wait` owns the slot and
     calls :meth:`release` if it cannot be used.
 
-    An async method that contains no suspension point still runs atomically
+    An ``async`` method that contains no suspension point still runs atomically
     when awaited directly. :class:`TokenBucket` relies on that property to
     preserve arrival ordering on one event loop. An implementation that
     performs I/O determines its own ordering at those suspension points.
@@ -64,8 +64,8 @@ class RateLimiter(ABC):
         """Reserve a slot and return the delay to sleep before sending.
 
         The delay must be non-negative, finite seconds; :meth:`wait` takes that
-        on trust, and a NaN would send the request through unthrottled. If
-        cancellation or another exception prevents this method from
+        on trust, and :data:`math.nan` would send the request through without
+        throttling. If cancellation or another exception prevents this method from
         returning, it must not leave a reservation behind. A backend whose
         reservation can outlive a cancelled network operation should use an
         idempotency key, transaction, or expiry so interrupted acquisition
@@ -207,8 +207,8 @@ class RateLimitMiddleware:
     For :class:`TokenBucket`, cancellation is the one exception to arrival
     order: a handed-back slot frees capacity that queued callers have already
     been given fixed delays against, so two of them can briefly send in the
-    same instant. When aiohttp exposes the request's timeout (aiohttp 3.15
-    and newer), a wait that would exceed it fails immediately with
+    same instant. When :mod:`aiohttp` exposes the request's timeout
+    (:mod:`aiohttp` 3.15 and newer), a wait that would exceed it fails immediately with
     :exc:`asyncio.TimeoutError` instead of sleeping toward a guaranteed timeout.
 
     Middleware order matters: middlewares listed earlier wrap the ones listed

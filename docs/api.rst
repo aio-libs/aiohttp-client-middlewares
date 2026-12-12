@@ -10,19 +10,16 @@ Digest authentication
 ---------------------
 
 .. autoclass:: DigestAuthMiddleware
-   :no-show-inheritance:
 
 
 Rate limiting
 -------------
 
 .. autoclass:: RateLimiter
-   :no-show-inheritance:
 
 .. autoclass:: TokenBucket
 
 .. autoclass:: RateLimitMiddleware
-   :no-show-inheritance:
 
    **Usage**
 

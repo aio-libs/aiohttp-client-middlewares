@@ -10,6 +10,8 @@
 
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
+from docutils import nodes
+
 # -- Project information -----------------------------------------------------
 
 github_url = "https://github.com"
@@ -128,3 +130,19 @@ html_sidebars = {
 
 # Output file base name for HTML help builder.
 htmlhelp_basename = f"{project}doc"
+
+
+def setup(app):
+    """Register a ``:brand:`` role for product names that have no built-in role.
+
+    The role wraps its text in an inline node, a ``<span class="brand">``, so it
+    renders as ordinary prose, can be styled via CSS, and is skipped by the
+    spelling checker.
+    """
+
+    def brand(name, rawtext, text, lineno, inliner, options=None, content=None):
+        # A structural ``inline`` node (rather than tagging a Text node) survives
+        # doctree pickling, so the spelling builder still sees it.
+        return [nodes.inline(rawtext, text, classes=["brand"])], []
+
+    app.add_role("brand", brand)

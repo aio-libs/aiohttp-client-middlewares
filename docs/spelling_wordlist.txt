@@ -1,12 +1,6 @@
-aiohttp
-async
-auth
+# Only list actual words here. Use :brand: for brand names, :mod: for libraries etc.
 backend
 cancelled
 idempotency
 middleware
 middlewares
-NaN
-qop
-quickstart
-unthrottled
