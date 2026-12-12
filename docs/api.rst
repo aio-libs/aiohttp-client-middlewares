@@ -19,8 +19,9 @@ Digest authentication
 
    This middleware implements HTTP Digest Authentication according to
    :rfc:`7616`. It supports both ``auth`` and ``auth-int`` quality of
-   protection (qop) modes and a variety of hashing algorithms (MD5, SHA,
-   SHA-256, SHA-512 and their session variants).
+   protection (qop) modes and the fixed-length hash algorithms that OpenSSL
+   provides through :mod:`hashlib`, for example MD5, SHA, SHA-256, SHA-512,
+   SHA-512-256 and SHA3-256, with their ``-SESS`` session variants.
 
    It automatically handles the digest authentication handshake by:
 
@@ -147,7 +148,7 @@ Rate limiting
    :param int burst: Bucket capacity. Must be at least 1.
    :raises ValueError: if ``rate`` or ``burst`` is out of range.
 
-.. class:: RateLimitMiddleware(limiter, per_domain=False)
+.. class:: RateLimitMiddleware(limiter, *, per_domain=False)
 
    Client middleware that throttles outgoing requests through a
    :class:`RateLimiter`.
