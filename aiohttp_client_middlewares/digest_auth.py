@@ -155,40 +155,82 @@ def parse_header_pairs(header: str) -> dict[str, str]:
 
 
 class DigestAuthMiddleware:
-    """
-    HTTP digest authentication middleware for aiohttp client.
+    """HTTP digest authentication client middleware.
 
-    This middleware intercepts 401 Unauthorized responses containing a Digest
-    authentication challenge, calculates the appropriate digest credentials,
-    and automatically retries the request with the proper Authorization header.
+    :param login: The user name.
+    :param password: The password.
+    :param preemptive: Send credentials with later requests to the same
+        protection space without waiting for a 401 challenge.
 
-    Features:
-    - Handles all aspects of Digest authentication handshake automatically
-    - Supports the fixed-length hash algorithms that OpenSSL provides
-      through :mod:`hashlib`, e.g. MD5, SHA, SHA-256, SHA-512, SHA-512-256,
-      SHA3-256 and their -SESS session variants
-    - Supports 'auth' and 'auth-int' quality of protection modes
-    - Properly handles quoted strings and parameter parsing
-    - Includes replay attack protection with client nonce count tracking
-    - Supports preemptive authentication per RFC 7616 Section 3.6
+    This middleware implements HTTP Digest Authentication according to
+    :rfc:`7616`. It supports both ``auth`` and ``auth-int`` quality of
+    protection (qop) modes and the fixed-length hash algorithms that OpenSSL
+    provides through :mod:`hashlib`, for example MD5, SHA, SHA-256, SHA-512,
+    SHA-512-256 and SHA3-256, with their ``-SESS`` session variants.
 
-    Origin scoping:
-    The credentials are scoped to the origin of the first request the
-    middleware handles. A request to a different origin is passed through
-    untouched, so it never receives a digest response computed from those
-    credentials, unless that origin falls within a protection space the
-    anchor origin advertised through the RFC 7616 ``domain`` directive. Make
-    the first request through the middleware against the intended origin, as
-    the anchor is pinned to it and not reset for the life of the instance.
+    It automatically handles the digest authentication handshake by:
 
-    Standards compliance:
-    - RFC 7616: HTTP Digest Access Authentication (primary reference)
-    - RFC 2617: HTTP Authentication (deprecated by RFC 7616)
-    - RFC 1945: Section 11.1 (username restrictions)
+    - Parsing 401 Unauthorized responses with ``WWW-Authenticate: Digest``
+      headers.
+    - Generating the appropriate ``Authorization: Digest`` header on retry.
+    - Maintaining nonce counts and challenge data per request, which
+      protects against replay.
+    - Reusing authentication credentials for subsequent requests to the same
+      protection space when ``preemptive=True`` (following :rfc:`7616`
+      Section 3.6).
 
-    Implementation notes:
+    **Preemptive authentication**
+
+    By default (``preemptive=True``) the middleware remembers successful
+    authentication challenges and automatically includes the ``Authorization``
+    header in subsequent requests to the same protection space. This avoids an
+    extra round trip and matches how modern web browsers handle digest
+    authentication.
+
+    If the server rejects the nonce as expired (a second 401, typically with
+    ``stale=true``), the middleware reissues the request once using the
+    refreshed challenge.
+
+    To disable preemptive authentication and require a 401 challenge for every
+    request, set ``preemptive=False``::
+
+        # Default behavior - preemptive auth enabled
+        digest = DigestAuthMiddleware(login="user", password="pass")
+
+        # Disable preemptive auth - always wait for the 401 challenge
+        digest = DigestAuthMiddleware(login="user", password="pass", preemptive=False)
+
+    **Origin scoping**
+
+    The credentials are scoped to the origin of the first request the middleware
+    handles. A request to a different origin is passed through untouched, so it
+    never receives a digest response computed from those credentials, unless that
+    origin falls within a protection space the anchor origin advertised through
+    the :rfc:`7616` ``domain`` directive. Make the first request through the
+    middleware against the intended origin, as the anchor is pinned to it and not
+    reset for the life of the instance.
+
+    **Usage**
+
+    ::
+
+        from aiohttp import ClientSession
+        from aiohttp_client_middlewares import DigestAuthMiddleware
+
+        digest = DigestAuthMiddleware(login="user", password="pass")
+        async with ClientSession(middlewares=(digest,)) as session:
+            # The middleware automatically handles the digest auth handshake.
+            async with session.get("http://protected.example.com") as resp:
+                assert resp.status == 200
+
+    **Standards**
+
+    - :rfc:`7616`: HTTP Digest Access Authentication (primary reference).
+    - :rfc:`2617`: HTTP Authentication (obsoleted by :rfc:`7616`).
+    - :rfc:`1945` Section 11.1: user name restrictions.
+
     The core digest calculation is inspired by the implementation in
-    https://github.com/requests/requests/blob/v2.18.4/requests/auth.py
+    `requests <https://github.com/requests/requests/blob/v2.18.4/requests/auth.py>`_,
     with added support for modern digest auth features and error handling.
     """
 

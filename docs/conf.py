@@ -37,9 +37,18 @@ version = ".".join(release.split(".")[:2])
 # extensions coming with Sphinx (named 'sphinx.ext.*') or your custom ones.
 extensions = [
     "sphinx.ext.autodoc",
+    "sphinx.ext.napoleon",
     "sphinx.ext.intersphinx",
     "sphinx.ext.viewcode",
 ]
+
+try:
+    import sphinxcontrib.spelling  # noqa: F401
+
+    extensions.append("sphinxcontrib.spelling")
+except ImportError:
+    # Spelling is optional locally (e.g. unavailable on Windows).
+    pass
 
 # The suffix of source filenames.
 source_suffix = ".rst"
@@ -57,10 +66,27 @@ highlight_language = "python3"
 
 # -- Options for autodoc -----------------------------------------------------
 
-# Render type hints in the description rather than the signature, keeping
-# signatures readable and warning-free.
-autodoc_typehints = "description"
+# The API reference is generated from the docstrings, so the signatures
+# shown always match the code.
+autodoc_typehints = "signature"
 autodoc_member_order = "bysource"
+autoclass_content = "class"
+add_module_names = False
+autodoc_default_options = {
+    "members": True,
+    "undoc-members": True,
+    "show-inheritance": True,
+}
+
+# Fail on references that do not resolve.
+nitpicky = True
+
+
+# -- Options for spelling ----------------------------------------------------
+
+spelling_warning = True
+spelling_ignore_acronyms = True
+spelling_ignore_wiki_words = True
 
 
 # -- Options for intersphinx -------------------------------------------------

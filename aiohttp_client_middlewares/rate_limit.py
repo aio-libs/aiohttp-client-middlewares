@@ -31,7 +31,32 @@ class RateLimiter(ABC):
 
     An async method that contains no suspension point still runs atomically
     when awaited directly. :class:`TokenBucket` relies on that property to
-    preserve arrival ordering on one event loop.
+    preserve arrival ordering on one event loop. An implementation that
+    performs I/O determines its own ordering at those suspension points.
+
+    A limiter backed by Redis might look like this::
+
+        class RedisLimiter(RateLimiter):
+            def __init__(self, redis, key, script):
+                self._redis, self._key, self._script = redis, key, script
+
+            async def acquire(self):
+                # An atomic script reserves the next slot and returns the delay
+                # in milliseconds: Redis turns Lua numbers into integers, so a
+                # fractional second cannot come back as one.
+                ms = await self._redis.evalsha(self._script, 1, self._key)
+                return ms / 1000
+
+            def clone(self, host):
+                return RedisLimiter(self._redis, f"{self._key}:{host}", self._script)
+
+    Putting *host* in the key is what makes ``per_domain=True`` mean a budget
+    per host for a shared backend; a limiter that keeps its state in-process,
+    like :class:`TokenBucket`, has nothing to key and can ignore it. Redirects
+    pick hosts too, so give those keys an expiry of their own rather than let a
+    shared backend keep one for every host ever seen. The sketch also leaves
+    :meth:`release` at the default no-op, and a cancelled round trip can leave a
+    reservation nobody holds; an expiry on each reservation covers both.
     """
 
     @abstractmethod
@@ -41,7 +66,10 @@ class RateLimiter(ABC):
         The delay must be non-negative, finite seconds; :meth:`wait` takes that
         on trust, and a NaN would send the request through unthrottled. If
         cancellation or another exception prevents this method from
-        returning, it must not leave a reservation behind.
+        returning, it must not leave a reservation behind. A backend whose
+        reservation can outlive a cancelled network operation should use an
+        idempotency key, transaction, or expiry so interrupted acquisition
+        cannot leak capacity.
         """
 
     @abstractmethod
@@ -114,6 +142,11 @@ class TokenBucket(RateLimiter):
     The bucket never sleeps and holds no tasks or loop state, so it can be
     shared across sequential event loops. It is not thread-safe: use it from
     one loop at a time.
+
+    :param rate: Token accrual rate, in tokens per second. Must be a
+        positive, finite number.
+    :param burst: Bucket capacity. Must be at least 1.
+    :raises ValueError: if ``rate`` or ``burst`` is out of range.
     """
 
     def __init__(self, rate: float = 10.0, burst: int = 10) -> None:
@@ -185,14 +218,16 @@ class RateLimitMiddleware:
     List ``RateLimitMiddleware`` last so that every request hitting the wire
     -- including such replays -- is throttled.
 
-    :param RateLimiter limiter: The :class:`RateLimiter` to throttle with --
+    :param limiter: The :class:`RateLimiter` to throttle with --
         for example ``TokenBucket(rate=5.0, burst=2)``. With
         ``per_domain=True`` it acts as a template: each target host gets
         ``limiter.clone(host)`` the first time that host is seen.
-    :param bool per_domain: When ``True``, keep an independent limiter per
+    :param per_domain: When ``True``, keep an independent limiter per
         target host instead of a single global one. Limiters are keyed on the
         URL host only (port and scheme are not distinguished) and are never
         evicted, so only enable this for a bounded, trusted set of hosts.
+        Redirects count, so the set of hosts is not entirely under the
+        caller's control.
     :raises TypeError: if ``limiter`` is not a :class:`RateLimiter`.
     """
 
