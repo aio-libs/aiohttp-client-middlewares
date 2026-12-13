@@ -1,0 +1,6 @@
+# Only list actual words here. Use :brand: for brand names, :mod: for libraries etc.
+backend
+cancelled
+idempotency
+middleware
+middlewares

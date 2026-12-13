@@ -12,6 +12,7 @@ help:
 	@echo "  test         Run the test suite with pytest"
 	@echo "  cov          Run the tests with coverage (term-missing + xml)"
 	@echo "  doc          Build the HTML documentation with Sphinx"
+	@echo "  doc-spelling Spell-check the documentation"
 	@echo "  build        Build the sdist and wheel with python -m build"
 	@echo "  clean        Remove build, cache and generated artifacts"
 
@@ -40,7 +41,11 @@ cov:
 
 .PHONY: doc
 doc:
-	sphinx-build -b html docs docs/_build/html
+	sphinx-build -n -W --keep-going -b html docs docs/_build/html
+
+.PHONY: doc-spelling
+doc-spelling:
+	sphinx-build -W --keep-going -b spelling docs docs/_build/spelling
 
 .PHONY: build
 build:
