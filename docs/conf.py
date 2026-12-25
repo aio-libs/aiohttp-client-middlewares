@@ -28,7 +28,7 @@ copyright = f"{project} contributors"
 try:
     release = _pkg_version("aiohttp-client-middlewares")
 except PackageNotFoundError:
-    release = "0.1.0"
+    release = "0.2.0"
 # The short X.Y version.
 version = ".".join(release.split(".")[:2])
 
