@@ -11,6 +11,7 @@ Features:
 
 import asyncio
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
@@ -32,6 +33,10 @@ _FETCHING: ContextVar[frozenset["BearerAuthMiddleware"]] = ContextVar(
     "_FETCHING", default=frozenset()
 )
 
+# Wider than the grammar of RFC 6750, as some servers issue tokens with other
+# punctuation, such as "|".
+_TOKEN_PATTERN = re.compile(r"[!-~]+")
+
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class BearerToken:
@@ -42,10 +47,33 @@ class BearerToken:
     :param expires_in: Lifetime in seconds, as in the ``expires_in`` field of
         an :brand:`OAuth` 2.0 token response. ``None`` means that it is unknown: the
         token is then used until a server rejects it.
+    :raises TypeError: if ``value`` is not a string or ``expires_in`` is not a
+        number, for example a number that the token response holds as a string.
+    :raises ValueError: if ``value`` is empty or has anything but printable
+        ASCII characters without spaces, or if ``expires_in`` is ``nan``.
     """
 
     value: str = field(repr=False)
     expires_in: float | None = None
+
+    def __post_init__(self) -> None:
+        """Refuse what an unchecked token response or file may contain."""
+        # The messages leave the value out, as an exception may be logged.
+        if not isinstance(self.value, str):
+            raise TypeError(f"value must be a string, got {type(self.value).__name__}")
+        if not _TOKEN_PATTERN.fullmatch(self.value):
+            raise ValueError(
+                "value must be printable ASCII without spaces, and not empty"
+            )
+        if self.expires_in is None:
+            return
+        if not isinstance(self.expires_in, (int, float)):
+            raise TypeError(
+                "expires_in must be a number of seconds or None, "
+                f"got {type(self.expires_in).__name__}"
+            )
+        if math.isnan(self.expires_in):
+            raise ValueError("expires_in must not be NaN")
 
 
 def _parse_origin(value: str | URL) -> str:
@@ -90,14 +118,16 @@ class BearerAuthMiddleware:
     returned right away when a second attempt would not help or is not safe:
 
     - The token was fetched for this very request.
-    - The body cannot be sent twice, which is the case for a file or an
-      asynchronous generator, or the request uses ``Expect: 100-continue``. The
-      next request still gets a new token.
+    - The body cannot be sent twice, which is the case for a file, an
+      asynchronous generator or a multipart form, or the request uses
+      ``Expect: 100-continue``. The next request still gets a new token.
 
-    An exception raised by *fetch_token* reaches every request that is waiting
-    for that token, and the next request calls *fetch_token* again. A request
-    that is cancelled or times out while waiting does not interrupt the call,
-    because losing the answer could also lose a single-use refresh token.
+    When *fetch_token* raises an exception, the next request calls it again.
+    The requests that are waiting use the current token if it has not expired
+    or been rejected yet, and the exception is dropped. Otherwise it reaches
+    each of them. A request that is cancelled or times out while waiting does
+    not interrupt the call, because losing the answer could also lose a
+    single-use refresh token.
 
     **Origins**
 
@@ -118,8 +148,14 @@ class BearerAuthMiddleware:
     When the connection that dropped was the one to the token endpoint, that
     calls *fetch_token* again.
 
+    A task that *fetch_token* starts skips this middleware too, for as long as it
+    runs. Start a task that needs the token somewhere else.
+
     The middleware may be shared between sessions, and between event loops that
-    run one after the other. It is not thread-safe.
+    run one after the other. It is not thread-safe. Closing a session interrupts
+    a token request that uses it, even if requests of other sessions are waiting
+    for the token. When some of the sessions are short-lived, let *fetch_token*
+    use a session of its own that outlives them.
 
     :param fetch_token: An asynchronous callable that takes a
         :class:`aiohttp.ClientSession` and returns a :class:`BearerToken`.
@@ -150,25 +186,34 @@ class BearerAuthMiddleware:
         self._fetch_token = fetch_token
         self._leeway = leeway
         self._token: BearerToken | None = None
-        # When to replace the token, on the clock of time.monotonic().
-        self._replace_at = math.inf
+        # When the token expires, on the clock of time.monotonic().
+        self._expires_at = math.inf
         self._fetch_task: asyncio.Task[BearerToken] | None = None
 
     def _current_token(self) -> BearerToken | None:
         """Return the stored token unless it is about to expire."""
-        return self._token if time.monotonic() < self._replace_at else None
+        replace_at = self._expires_at - self._leeway
+        return self._token if time.monotonic() < replace_at else None
 
     async def _fetch(self, session: ClientSession) -> BearerToken:
-        """Fetch and store a token. Runs in a task, so in its own context."""
+        """Fetch and store a token, or fall back to one that is still valid.
+
+        Runs in a task, so in its own context.
+        """
         _FETCHING.set(_FETCHING.get() | {self})
         # The lifetime starts somewhere between the request and its response.
         # Counting from the request can only replace the token too early.
         started = time.monotonic()
-        token = await self._fetch_token(session)
-        self._replace_at = (
-            math.inf
-            if token.expires_in is None
-            else started + token.expires_in - self._leeway
+        try:
+            token = await self._fetch_token(session)
+        except Exception:
+            # The leeway is there so that a renewal can fail and be repeated. A
+            # token that was rejected in the meantime is no longer stored.
+            if self._token is not None and time.monotonic() < self._expires_at:
+                return self._token
+            raise
+        self._expires_at = (
+            math.inf if token.expires_in is None else started + token.expires_in
         )
         self._token = token
         return token
@@ -191,13 +236,14 @@ class BearerAuthMiddleware:
         if str(request.url.origin()) not in self._origins or self in _FETCHING.get():
             return await handler(request)
 
+        stored = self._token
         token = self._current_token()
-        is_new = token is None
         if token is None:
             token = await self._wait_for_token(request.session)
         request.headers[hdrs.AUTHORIZATION] = f"Bearer {token.value}"
         response = await handler(request)
-        if response.status != 401 or is_new:
+        # Replacing a token that was fetched for this request would not help.
+        if response.status != 401 or token is not stored:
             return response
 
         # Another request may have replaced the token in the meantime. Compare

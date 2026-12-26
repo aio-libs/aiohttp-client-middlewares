@@ -11,6 +11,7 @@ from aiohttp import (
     ClientResponseError,
     ClientSession,
     ClientTimeout,
+    MultipartWriter,
     TCPConnector,
     hdrs,
     web,
@@ -320,11 +321,18 @@ async def _stream() -> AsyncIterator[bytes]:
     yield b"data"
 
 
+def _multipart() -> MultipartWriter:
+    writer = MultipartWriter("form-data", boundary="x")
+    writer.append("data")
+    return writer
+
+
 @pytest.mark.parametrize(
     ("make_data", "headers"),
     (
         pytest.param(_stream, {}, id="async-iterable"),
         pytest.param(lambda: io.BytesIO(b"data"), {}, id="file"),
+        pytest.param(_multipart, {}, id="multipart"),
         pytest.param(
             lambda: b"data", {"Expect": "100-Continue"}, id="expect-100-continue"
         ),
@@ -344,7 +352,8 @@ async def test_request_that_cannot_be_resent_is_sent_once(
 
     async with session.post(base / "items", data=make_data(), headers=headers) as resp:
         assert (resp.status, await resp.read()) == (401, b"rejected")
-    assert api.seen == [("Bearer token-1", b"data")]
+    assert api.tokens_seen == ["Bearer token-1"]
+    assert b"data" in api.seen[0][1]
 
     assert await _status(session, base / "items") == 200
     assert api.tokens_seen[1:] == ["Bearer token-2"]
@@ -509,6 +518,73 @@ async def test_fetch_error_reaches_every_waiter(api: _Api, base: URL) -> None:
         assert await _status(session, base / "items") == 200
 
 
+class _FailingFetch:
+    """A ``fetch_token`` that can be made to fail, and counts its calls."""
+
+    def __init__(self, api: _Api) -> None:
+        self._api = api
+        self.calls = 0
+        self.is_failing = False
+
+    async def __call__(self, session: ClientSession) -> BearerToken:
+        self.calls += 1
+        # Let the other requests join this call.
+        await asyncio.sleep(0)
+        if self.is_failing:
+            raise ValueError("no token")
+        return BearerToken(value=self._api.valid, expires_in=100.0)
+
+
+async def test_failed_renewal_keeps_a_valid_token(
+    api: _Api, base: URL, clock: _FakeClock
+) -> None:
+    """A renewal can fail within the leeway, and each new request repeats it."""
+    fetch_token = _FailingFetch(api)
+    auth = BearerAuthMiddleware(fetch_token, origins=[base])
+    async with ClientSession(middlewares=(auth,)) as session:
+        await _status(session, base / "items")
+        fetch_token.is_failing = True
+
+        clock.now += 99.9
+        statuses = await asyncio.gather(
+            *(_status(session, base / "items") for _ in range(3))
+        )
+        assert statuses == [200] * 3
+        assert fetch_token.calls == 2
+        assert await _status(session, base / "items") == 200
+        assert fetch_token.calls == 3
+
+        clock.now += 0.1
+        with pytest.raises(ValueError, match=r"^no token$"):
+            await _status(session, base / "items")
+
+        fetch_token.is_failing = False
+        assert await _status(session, base / "items") == 200
+
+
+async def test_failed_renewal_does_not_keep_a_rejected_token(
+    api: _Api, base: URL, clock: _FakeClock
+) -> None:
+    """A token that is kept after a failed renewal can still be rejected."""
+    fetch_token = _FailingFetch(api)
+    auth = BearerAuthMiddleware(fetch_token, origins=[base])
+    async with ClientSession(middlewares=(auth,)) as session:
+        await _status(session, base / "items")
+        fetch_token.is_failing = True
+        clock.now += 80.0
+        api.valid = "token-1"
+
+        with pytest.raises(ValueError, match=r"^no token$"):
+            await _status(session, base / "items")
+        # One call for the renewal and one for the rejection.
+        assert fetch_token.calls == 3
+        assert api.tokens_seen == ["Bearer token-0"] * 2
+
+        fetch_token.is_failing = False
+        assert await _status(session, base / "items") == 200
+    assert api.tokens_seen[2:] == ["Bearer token-1"]
+
+
 async def test_cancelled_request_does_not_interrupt_the_fetch(
     api: _Api, base: URL
 ) -> None:
@@ -613,3 +689,60 @@ def test_token_repr_hides_the_value() -> None:
     """Logging a token does not reveal it."""
     token = BearerToken(value="secret", expires_in=60)
     assert repr(token) == "BearerToken(expires_in=60)"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "message"),
+    (
+        pytest.param(
+            {"value": None},
+            TypeError,
+            r"^value must be a string, got NoneType$",
+            id="missing-value",
+        ),
+        pytest.param(
+            {"value": ""},
+            ValueError,
+            r"^value must be printable ASCII without spaces, and not empty$",
+            id="empty-value",
+        ),
+        *(
+            pytest.param(
+                {"value": value},
+                ValueError,
+                r"^(?!.*secret)value must be printable ASCII without spaces",
+                id=name,
+            )
+            for name, value in (
+                ("newline", "secret\n"),
+                ("prefix", "Bearer secret"),
+                ("control-character", "secret\x7f"),
+                ("non-ascii", "secret\xe9"),
+            )
+        ),
+        pytest.param(
+            {"value": "secret", "expires_in": "3600"},
+            TypeError,
+            r"^expires_in must be a number of seconds or None, got str$",
+            id="string-lifetime",
+        ),
+        pytest.param(
+            {"value": "secret", "expires_in": math.nan},
+            ValueError,
+            r"^expires_in must not be NaN$",
+            id="nan-lifetime",
+        ),
+    ),
+)
+def test_invalid_token(
+    kwargs: dict[str, object], error: type[Exception], message: str
+) -> None:
+    """A token that cannot work is refused, without repeating its value."""
+    with pytest.raises(error, match=message):
+        BearerToken(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", ("a.b-c_d~e+f/g==", "1|abc:def"))
+def test_token_characters(value: str) -> None:
+    """Punctuation is accepted, including some that RFC 6750 does not list."""
+    assert BearerToken(value=value).value == value
