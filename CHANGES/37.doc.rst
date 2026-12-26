@@ -1,2 +1,0 @@
-Generated the API reference from the docstrings with ``autoclass``, so the documented signatures always match the code
--- by :user:`rodrigobnogueira`.
