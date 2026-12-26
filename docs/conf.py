@@ -82,6 +82,11 @@ autodoc_default_options = {
 
 # Fail on references that do not resolve.
 nitpicky = True
+nitpick_ignore = [
+    # The private location of a class that aiohttp documents as
+    # aiohttp.ClientSession. Signatures show the private one.
+    ("py:class", "aiohttp.client.ClientSession"),
+]
 
 
 # -- Options for spelling ----------------------------------------------------

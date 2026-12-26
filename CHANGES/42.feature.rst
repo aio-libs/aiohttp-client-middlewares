@@ -1,0 +1,4 @@
+Added :class:`~aiohttp_client_middlewares.BearerAuthMiddleware`, which sends
+a bearer token to a list of origins and fetches a new one when it expires or is
+rejected
+-- by :user:`rodrigobnogueira`.

@@ -8,6 +8,8 @@ This package collects ready-to-use middlewares for
 
 - :class:`~aiohttp_client_middlewares.DigestAuthMiddleware` -- HTTP Digest
   authentication.
+- :class:`~aiohttp_client_middlewares.BearerAuthMiddleware` -- bearer token
+  authentication with automatic token refresh.
 - :class:`~aiohttp_client_middlewares.RateLimitMiddleware` -- client-side
   token-bucket rate limiting.
 
@@ -28,6 +30,13 @@ argument. HTTP Digest authentication:
 
 .. literalinclude:: code/index.py
    :pyobject: digest_auth_example
+   :lines: 2-
+   :dedent:
+
+Bearer token authentication, here with the :brand:`OAuth` 2.0 refresh token grant:
+
+.. literalinclude:: code/index.py
+   :pyobject: bearer_auth_example
    :lines: 2-
    :dedent:
 
