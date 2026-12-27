@@ -29,6 +29,8 @@ from aiohttp import (
 )
 from yarl import URL
 
+from ._origins import parse_origins
+
 # The fetches that the current context is part of. Their own requests must not
 # wait for the token that they are fetching.
 _FETCHES: ContextVar[Mapping["BearerAuthMiddleware", asyncio.Task[object] | None]] = (
@@ -76,20 +78,6 @@ class BearerToken:
             )
         if math.isnan(self.expires_in):
             raise ValueError("expires_in must not be NaN")
-
-
-def _parse_origin(value: str | URL) -> str:
-    """Return the normalized origin of *value*, which must be nothing more."""
-    url = URL(value)
-    origin = url.origin()
-    if url != origin:
-        raise ValueError(
-            "origins must have only a scheme, a host and an optional port, "
-            f"got a longer URL for {str(origin)!r}"
-        )
-    # Not the URL: yarl compares "https://host:443" and "https://host" as
-    # different, although both turn into the same string.
-    return str(origin)
 
 
 def _can_resend(request: ClientRequest) -> bool:
@@ -209,11 +197,7 @@ class BearerAuthMiddleware:
         origins: Iterable[str | URL],
         leeway: float = 30.0,
     ) -> None:
-        if isinstance(origins, (str, URL)):
-            raise TypeError("origins must be an iterable of origins, not a single one")
-        self._origins = frozenset(_parse_origin(origin) for origin in origins)
-        if not self._origins:
-            raise ValueError("origins must not be empty")
+        self._origins = parse_origins(origins)
         if not math.isfinite(leeway) or leeway < 0:
             raise ValueError(f"leeway must be a finite number >= 0, got {leeway!r}")
         self._fetch_token = fetch_token
