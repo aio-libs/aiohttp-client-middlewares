@@ -42,6 +42,11 @@ Request signing
       :lines: 2-
       :dedent:
 
+   The signature is in the URL that is sent, which is
+   :attr:`request_info.url <aiohttp.RequestInfo.url>` of the response.
+   :attr:`ClientResponse.url <aiohttp.ClientResponse.url>` and the messages of
+   exceptions have the URL without it, so that it does not end up in logs.
+
    The server sees the whole URL. If it redirects to one with the same query,
    the old signature is part of it, even if the redirect goes to another origin.
 

@@ -13,6 +13,7 @@ from aiohttp import (
     ClientRequest,
     ClientResponse,
     Payload,
+    hdrs,
 )
 from yarl import URL
 
@@ -44,7 +45,9 @@ async def _read_body(request: ClientRequest) -> bytes:
     # body.
     collector = _BodyCollector()
     await payload.write(collector)  # type: ignore[arg-type]
-    body = bytes(collector.body)
+    # aiohttp sends no more than this, whatever the size of the body.
+    length = request.headers.get(hdrs.CONTENT_LENGTH)
+    body = bytes(collector.body[: None if length is None else int(length)])
     if not isinstance(payload, BytesPayload):
         # A pipe or a generator can only be read once. BytesIO is sent in chunks,
         # and unlike bytes it does not cause a warning when it is large.

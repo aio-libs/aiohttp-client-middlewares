@@ -13,6 +13,7 @@ from aiohttp import (
     ClientHandlerType,
     ClientRequest,
     ClientResponse,
+    ClientResponseError,
     ClientSession,
     FormData,
     MultipartWriter,
@@ -24,6 +25,11 @@ from yarl import URL
 from aiohttp_client_middlewares import RequestSigningMiddleware
 
 _Sign = Callable[[ClientRequest, bytes], None]
+
+_needs_update_body = pytest.mark.skipif(
+    not hasattr(ClientRequest, "update_body"),
+    reason="aiohttp 3.12.0 cannot replace the body of a request",
+)
 
 
 def _digest(message: bytes) -> str:
@@ -183,12 +189,37 @@ def _encoded_parts() -> MultipartWriter:
         pytest.param(lambda: {"data": b"raw"}, b"raw", id="bytes"),
         pytest.param(lambda: {"json": {"a": 1}}, b'{"a": 1}', id="json"),
         pytest.param(lambda: {"data": {"a": "b c"}}, b"a=b+c", id="form"),
-        pytest.param(lambda: {"data": io.BytesIO(b"file")}, b"file", id="file"),
-        pytest.param(lambda: {"data": _generate()}, b"first second", id="generator"),
+        pytest.param(
+            lambda: {"data": io.BytesIO(b"file")},
+            b"file",
+            id="file",
+            marks=_needs_update_body,
+        ),
+        pytest.param(
+            lambda: {"data": _generate()},
+            b"first second",
+            id="generator",
+            marks=_needs_update_body,
+        ),
         # aiohttp warns when more than 1 MiB is sent as bytes.
-        pytest.param(lambda: {"data": _generate_much()}, b"a" * 2**21, id="large"),
-        pytest.param(lambda: {"data": _form()}, b"content", id="multipart"),
-        pytest.param(lambda: {"data": _encoded_parts()}, b"cGFydA==", id="base64"),
+        pytest.param(
+            lambda: {"data": _generate_much()},
+            b"a" * 2**21,
+            id="large",
+            marks=_needs_update_body,
+        ),
+        pytest.param(
+            lambda: {"data": _form()},
+            b"content",
+            id="multipart",
+            marks=_needs_update_body,
+        ),
+        pytest.param(
+            lambda: {"data": _encoded_parts()},
+            b"cGFydA==",
+            id="base64",
+            marks=_needs_update_body,
+        ),
         # The server gets it decompressed.
         pytest.param(
             lambda: {"data": b"raw", "compress": "deflate"}, b"raw", id="compress"
@@ -215,11 +246,54 @@ async def test_body_is_signed_and_sent(
     assert expected in api.bodies[0]
 
 
+@pytest.mark.parametrize(
+    "make_body",
+    (
+        pytest.param(lambda: b"0123456789", id="bytes"),
+        pytest.param(
+            lambda: io.BytesIO(b"0123456789"), id="file", marks=_needs_update_body
+        ),
+    ),
+)
+async def test_content_length_limits_the_body(
+    api: _Api, base: URL, make_body: Callable[[], object]
+) -> None:
+    """The middleware does not send, or sign, more than the caller asked for."""
+    signing = RequestSigningMiddleware(_sign_in_header, origins=[base])
+    async with ClientSession(middlewares=(signing,)) as session:
+        async with session.post(
+            base / "items", data=make_body(), headers={"Content-Length": "5"}
+        ) as resp:
+            assert resp.status == 200
+
+    assert api.seen == ["header"]
+    assert api.bodies == [b"01234"]
+
+
+async def test_response_url_has_no_signature(api: _Api, base: URL) -> None:
+    """Code that logs the URL or an exception does not log the signature."""
+    api.failures = 1
+    signing = RequestSigningMiddleware(_sign_in_url, origins=[base])
+    async with ClientSession(middlewares=(signing,)) as session:
+        async with session.get(base / "items") as resp:
+            assert resp.url == base / "items"
+            assert "signature" in resp.request_info.url.query
+            with pytest.raises(ClientResponseError) as error:
+                resp.raise_for_status()
+
+    assert "signature" not in str(error.value)
+    assert api.seen == ["url"]
+
+
 @_both_places
 @pytest.mark.parametrize(
     "make_body",
-    (lambda: b"raw", lambda: io.BytesIO(b"file"), _generate, _form),
-    ids=("bytes", "file", "generator", "multipart"),
+    (
+        pytest.param(lambda: b"raw", id="bytes"),
+        pytest.param(lambda: io.BytesIO(b"file"), id="file", marks=_needs_update_body),
+        pytest.param(_generate, id="generator", marks=_needs_update_body),
+        pytest.param(_form, id="multipart", marks=_needs_update_body),
+    ),
 )
 async def test_retry_is_signed_again(
     api: _Api, base: URL, sign: _Sign, place: str, make_body: Callable[[], object]
@@ -248,6 +322,7 @@ def pipe() -> Iterator[IO[bytes]]:
         yield file
 
 
+@_needs_update_body
 @pytest.mark.parametrize("in_form", (False, True), ids=("alone", "in-form"))
 async def test_pipe_is_sent_with_every_attempt(
     api: _Api, base: URL, pipe: IO[bytes], in_form: bool
