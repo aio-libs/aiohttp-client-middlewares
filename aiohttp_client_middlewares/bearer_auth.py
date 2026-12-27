@@ -105,6 +105,12 @@ def _can_resend(request: ClientRequest) -> bool:
     )
 
 
+def _drop_exception(task: asyncio.Task[BearerToken]) -> None:
+    """Mark the exception of a fetch as seen, as nobody may be waiting for it."""
+    if not task.cancelled():
+        task.exception()
+
+
 class BearerAuthMiddleware:
     """Client middleware that authenticates requests with a bearer token.
 
@@ -120,14 +126,16 @@ class BearerAuthMiddleware:
     - The token was fetched for this very request.
     - The body cannot be sent twice, which is the case for a file, an
       asynchronous generator or a multipart form, or the request uses
-      ``Expect: 100-continue``. The next request still gets a new token.
+      ``Expect: 100-continue``.
+
+    A rejected token is not used again, so the next request gets a new one.
 
     When *fetch_token* raises an exception, the next request calls it again.
     The requests that are waiting use the current token if it has not expired
     or been rejected yet, and the exception is dropped. Otherwise it reaches
-    each of them. A request that is cancelled or times out while waiting does
-    not interrupt the call, because losing the answer could also lose a
-    single-use refresh token.
+    each of them, if there are any left. A request that is cancelled or times
+    out while waiting does not interrupt the call, because losing the answer
+    could also lose a single-use refresh token.
 
     **Origins**
 
@@ -147,6 +155,11 @@ class BearerAuthMiddleware:
     :mod:`aiohttp` repeats an idempotent request once after a dropped connection.
     When the connection that dropped was the one to the token endpoint, that
     calls *fetch_token* again.
+
+    With several of these middlewares on a session, those requests still go
+    through the others. Pass ``middlewares=()`` to them if the token endpoint is
+    on an origin that another one lists. When two middlewares need a token from
+    each other at the same time, one of the requests is sent without it.
 
     A task that *fetch_token* starts skips this middleware too, for as long as it
     runs. Start a task that needs the token somewhere else.
@@ -189,11 +202,30 @@ class BearerAuthMiddleware:
         # When the token expires, on the clock of time.monotonic().
         self._expires_at = math.inf
         self._fetch_task: asyncio.Task[BearerToken] | None = None
+        # The middlewares that the fetch in progress waits for, one per request.
+        self._waiting_for: list[BearerAuthMiddleware] = []
 
     def _current_token(self) -> BearerToken | None:
         """Return the stored token unless it is about to expire."""
         replace_at = self._expires_at - self._leeway
         return self._token if time.monotonic() < replace_at else None
+
+    def _discard(self, token: BearerToken) -> None:
+        """Forget a rejected token unless it has been replaced already."""
+        # Compare the objects, as an endpoint can return an equal token again.
+        if self._token is token:
+            self._token = None
+
+    def _needs_caller(self) -> bool:
+        """Whether a token can only arrive after the current request is done.
+
+        That is so when ``fetch_token`` makes the request, and when the fetch in
+        progress waits, maybe through other middlewares, for the one that does.
+        """
+        # This ends, as no request starts a wait for which this is true.
+        return self in _FETCHING.get() or any(
+            middleware._needs_caller() for middleware in self._waiting_for
+        )
 
     async def _fetch(self, session: ClientSession) -> BearerToken:
         """Fetch and store a token, or fall back to one that is still valid.
@@ -223,8 +255,16 @@ class BearerAuthMiddleware:
         task = self._fetch_task
         if task is None or task.done():
             task = self._fetch_task = asyncio.create_task(self._fetch(session))
-        # Unlike awaiting the task, wait() leaves it running on cancellation.
-        await asyncio.wait({task})
+            task.add_done_callback(_drop_exception)
+        fetching = _FETCHING.get()
+        for middleware in fetching:
+            middleware._waiting_for.append(self)
+        try:
+            # Unlike awaiting the task, wait() leaves it running on cancellation.
+            await asyncio.wait({task})
+        finally:
+            for middleware in fetching:
+                middleware._waiting_for.remove(self)
         return task.result()
 
     async def __call__(
@@ -233,7 +273,7 @@ class BearerAuthMiddleware:
         handler: ClientHandlerType,
     ) -> ClientResponse:
         """Send the request with a token, replacing a rejected one once."""
-        if str(request.url.origin()) not in self._origins or self in _FETCHING.get():
+        if str(request.url.origin()) not in self._origins or self._needs_caller():
             return await handler(request)
 
         stored = self._token
@@ -242,21 +282,26 @@ class BearerAuthMiddleware:
             token = await self._wait_for_token(request.session)
         request.headers[hdrs.AUTHORIZATION] = f"Bearer {token.value}"
         response = await handler(request)
-        # Replacing a token that was fetched for this request would not help.
-        if response.status != 401 or token is not stored:
+        if response.status != 401:
             return response
 
-        # Another request may have replaced the token in the meantime. Compare
-        # the objects, as an endpoint can return an equal token again.
-        if self._token is token:
-            self._token = None
-        if not _can_resend(request):
+        self._discard(token)
+        if (
+            # Replacing a token that was fetched for this request would not help.
+            token is not stored
+            or not _can_resend(request)
+            or self._needs_caller()
+        ):
             return response
 
         # Free the connection first: the fetch may need it.
         response.release()
+        # Another request may have replaced the token in the meantime.
         token = self._current_token()
         if token is None:
             token = await self._wait_for_token(request.session)
         request.headers[hdrs.AUTHORIZATION] = f"Bearer {token.value}"
-        return await handler(request)
+        response = await handler(request)
+        if response.status == 401:
+            self._discard(token)
+        return response

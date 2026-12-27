@@ -1,6 +1,7 @@
 """Tests for the bearer token authentication middleware."""
 
 import asyncio
+import gc
 import io
 import math
 from collections.abc import AsyncIterator, Callable
@@ -28,6 +29,7 @@ class _Api:
     def __init__(self) -> None:
         self.valid = "token-0"
         self.issued = 0
+        self.issues_valid_tokens = True
         self.seen: list[tuple[str | None, bytes]] = []
         self.expires_in: float | None = None
         self.redirect_to = ""
@@ -48,10 +50,9 @@ class _Api:
         # A token request that carries a token went through the middleware.
         assert hdrs.AUTHORIZATION not in request.headers
         self.issued += 1
-        self.valid = f"token-{self.issued}"
-        return web.json_response(
-            {"access_token": self.valid, "expires_in": self.expires_in}
-        )
+        token = f"token-{self.issued}"
+        self.valid = token if self.issues_valid_tokens else "revoked"
+        return web.json_response({"access_token": token, "expires_in": self.expires_in})
 
     async def redirect(self, request: web.Request) -> web.Response:
         raise web.HTTPFound(self.redirect_to)
@@ -286,35 +287,36 @@ async def test_late_rejection_uses_the_token_fetched_meanwhile(
     assert seen[-1] == ("/slow", "Bearer 2")
 
 
-async def test_second_rejection_is_returned(aiohttp_server: AiohttpServer) -> None:
+async def test_second_rejection_is_returned(
+    api: _Api, base: URL, session: ClientSession
+) -> None:
     """A server that rejects every token gets two attempts per request at most."""
-    sends = 0
+    await _status(session, base / "items")
+    api.valid = "revoked"
+    api.issues_valid_tokens = False
+    async with session.get(base / "items") as resp:
+        assert (resp.status, await resp.read()) == (401, b"rejected")
+    assert api.tokens_seen == ["Bearer token-1", "Bearer token-1", "Bearer token-2"]
+    assert api.issued == 2
 
-    async def handler(request: web.Request) -> web.Response:
-        nonlocal sends
-        sends += 1
-        return web.Response(status=401, text="no")
 
-    app = web.Application()
-    app.router.add_get("/", handler)
-    base = (await aiohttp_server(app)).make_url("/")
-    calls = 0
+@pytest.mark.parametrize(
+    "is_resend", (pytest.param(False, id="first-send"), pytest.param(True, id="resend"))
+)
+async def test_rejected_new_token_is_not_reused(
+    api: _Api, base: URL, session: ClientSession, is_resend: bool
+) -> None:
+    """A body that can be sent only once does not go out with a rejected token."""
+    if is_resend:
+        await _status(session, base / "items")
+        api.valid = "revoked"
+    api.issues_valid_tokens = False
+    assert await _status(session, base / "items") == 401
 
-    async def fetch_token(session: ClientSession) -> BearerToken:
-        nonlocal calls
-        calls += 1
-        return BearerToken(value=str(calls))
-
-    auth = BearerAuthMiddleware(fetch_token, origins=[base])
-    async with ClientSession(middlewares=(auth,)) as session:
-        async with session.get(base) as resp:
-            assert (resp.status, await resp.text()) == (401, "no")
-        # The token was new, so another one would not have helped.
-        assert (sends, calls) == (1, 1)
-
-        async with session.get(base) as resp:
-            assert (resp.status, await resp.text()) == (401, "no")
-        assert (sends, calls) == (3, 2)
+    api.issues_valid_tokens = True
+    async with session.post(base / "items", data=_stream()) as resp:
+        assert resp.status == 200
+    assert api.issued == 2 + is_resend
 
 
 async def _stream() -> AsyncIterator[bytes]:
@@ -495,6 +497,118 @@ async def test_two_middlewares_that_need_each_other(
             assert await _status(session, base / "items") == 200
 
 
+@pytest.mark.parametrize("count", (2, 3))
+async def test_concurrent_fetches_that_need_each_other(
+    aiohttp_server: AiohttpServer, count: int
+) -> None:
+    """Fetches that wait for each other in a circle do not deadlock."""
+    apis = [_Api() for _ in range(count)]
+    bases = [(await aiohttp_server(api.app)).make_url("/").origin() for api in apis]
+    calls: list[int] = []
+
+    def make_middleware(index: int) -> BearerAuthMiddleware:
+        async def fetch_token(session: ClientSession) -> BearerToken:
+            calls.append(index)
+            await _status(session, bases[(index + 1) % count] / "items")
+            return BearerToken(value="token-0")
+
+        return BearerAuthMiddleware(fetch_token, origins=[bases[index]])
+
+    middlewares = tuple(make_middleware(index) for index in range(count))
+    async with ClientSession(middlewares=middlewares) as session:
+        async with asyncio.timeout(10):
+            statuses = await asyncio.gather(
+                *(_status(session, base / "items") for base in bases)
+            )
+    assert statuses == [200] * count
+    assert sorted(calls) == list(range(count))
+    # Only the request that closes the circle goes without a token.
+    seen = [token for api in apis for token in api.tokens_seen]
+    assert seen.count(None) == 1
+
+
+async def test_finished_fetch_no_longer_counts_as_waiting(
+    aiohttp_server: AiohttpServer, clock: _FakeClock
+) -> None:
+    """A fetch gets the token of a middleware that once waited for its own."""
+    first_api, second_api = _Api(), _Api()
+    base = (await aiohttp_server(first_api.app)).make_url("/").origin()
+    other = (await aiohttp_server(second_api.app)).make_url("/").origin()
+
+    async def fetch_first(session: ClientSession) -> BearerToken:
+        await _status(session, other / "items")
+        return BearerToken(value="token-0")
+
+    calls = 0
+
+    async def fetch_second(session: ClientSession) -> BearerToken:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            assert await _status(session, base / "items") == 200
+        return BearerToken(value="token-0", expires_in=100.0)
+
+    first = BearerAuthMiddleware(fetch_first, origins=[base])
+    second = BearerAuthMiddleware(fetch_second, origins=[other])
+    async with ClientSession(middlewares=(first, second)) as session:
+        assert await _status(session, base / "items") == 200
+        clock.now += 100.0
+        assert await _status(session, other / "items") == 200
+    assert calls == 2
+
+
+async def test_rejection_during_a_fetch_that_waits_for_this_one(
+    aiohttp_server: AiohttpServer,
+) -> None:
+    """A fetch gets the 401 when the new token depends on that very fetch."""
+    second_fetch = asyncio.Event()
+    is_revoked = False
+    paths: list[str] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        paths.append(request.path)
+        if request.path == "/from-first":
+            # Answer once the second fetch waits for the first one.
+            await second_fetch.wait()
+        is_rejected = is_revoked and request.headers[hdrs.AUTHORIZATION] == "Bearer 1"
+        return web.Response(status=401 if is_rejected else 200)
+
+    def make_app() -> web.Application:
+        app = web.Application()
+        app.router.add_get("/{path}", handler)
+        return app
+
+    base = (await aiohttp_server(make_app())).make_url("/").origin()
+    other = (await aiohttp_server(make_app())).make_url("/").origin()
+    statuses: list[int] = []
+    calls = 0
+
+    async def fetch_first(session: ClientSession) -> BearerToken:
+        statuses.append(await _status(session, other / "from-first"))
+        return BearerToken(value="first")
+
+    async def fetch_second(session: ClientSession) -> BearerToken:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            second_fetch.set()
+            await _status(session, base / "from-second")
+        return BearerToken(value=str(calls))
+
+    first = BearerAuthMiddleware(fetch_first, origins=[base])
+    second = BearerAuthMiddleware(fetch_second, origins=[other])
+    async with ClientSession(middlewares=(first, second)) as session:
+        async with asyncio.timeout(10):
+            assert await _status(session, other / "warm-up") == 200
+            is_revoked = True
+            waiting = asyncio.create_task(_status(session, base / "items"))
+            while "/from-first" not in paths:
+                await asyncio.sleep(0.001)
+            assert await _status(session, other / "items") == 200
+            assert await waiting == 200
+    assert statuses == [401]
+
+
 async def test_fetch_error_reaches_every_waiter(api: _Api, base: URL) -> None:
     """All waiting requests fail with the error, and the next one tries again."""
     calls = 0
@@ -615,7 +729,37 @@ async def test_cancelled_request_does_not_interrupt_the_fetch(
     assert calls == 1
 
 
-def test_middleware_survives_its_event_loop() -> None:
+async def test_fetch_error_without_waiters_is_not_logged(base: URL) -> None:
+    """A fetch that fails after its last request has gone stays silent."""
+    logged: list[dict[str, object]] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: logged.append(context)
+    )
+    finish = asyncio.Event()
+    calls = 0
+
+    async def fetch_token(session: ClientSession) -> BearerToken:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await finish.wait()
+            raise ValueError("no token")
+        return BearerToken(value="token-0")
+
+    auth = BearerAuthMiddleware(fetch_token, origins=[base])
+    async with ClientSession(middlewares=(auth,)) as session:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await _status(session, base / "items")
+        finish.set()
+        await asyncio.sleep(0.01)
+        # This replaces the failed task, which asyncio logs when it is collected.
+        assert await _status(session, base / "items") == 200
+    gc.collect()
+    assert not logged
+
+
+def test_middleware_survives_its_event_loop(caplog: pytest.LogCaptureFixture) -> None:
     """A fetch cut short by the end of a loop does not block the next loop."""
     hang = True
     response = SimpleNamespace(status=200)
@@ -639,6 +783,7 @@ def test_middleware_survives_its_event_loop() -> None:
 
     with pytest.raises(TimeoutError):
         asyncio.run(send())
+    assert not caplog.records
     hang = False
     assert asyncio.run(send()) is response
 
