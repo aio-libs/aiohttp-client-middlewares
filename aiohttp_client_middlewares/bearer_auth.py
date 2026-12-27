@@ -170,8 +170,9 @@ class BearerAuthMiddleware:
 
     Until it returns, the requests that it makes skip this middleware, even to a
     listed origin, so the session can be used as it is. Give them a timeout, as
-    every waiting request depends on them. If it is shorter than *leeway*, a
-    renewal that gets no answer fails while the current token can still be used.
+    every waiting request depends on them. If a renewal fails, the current token
+    is used until it expires, so a timeout well below *leeway* usually leaves time
+    for that.
 
     With several of these middlewares on a session, those requests still go
     through the others. List the origin of a token endpoint in another middleware
