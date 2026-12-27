@@ -27,9 +27,9 @@ from aiohttp import (
 )
 from yarl import URL
 
-# The middlewares whose ``fetch_token`` is running in the current context.
-# Their own requests must not wait for the token that they are fetching.
-_FETCHING: ContextVar[frozenset["BearerAuthMiddleware"]] = ContextVar(
+# The fetches that the current context is part of. Their own requests must not
+# wait for the token that they are fetching.
+_FETCHING: ContextVar[frozenset["_Fetch"]] = ContextVar(
     "_FETCHING", default=frozenset()
 )
 
@@ -105,6 +105,31 @@ def _can_resend(request: ClientRequest) -> bool:
     )
 
 
+class _Fetch:
+    """One call of ``fetch_token``, which runs in a task."""
+
+    def __init__(self) -> None:
+        # None while the task is being created. An eager task runs at that point.
+        self.task: asyncio.Task[BearerToken] | None = None
+        # The fetches that requests of this one wait for, one item per request.
+        self.waiting_for: list[_Fetch] = []
+
+    def is_running(self) -> bool:
+        return self.task is None or not self.task.done()
+
+    def needs(self, fetches: frozenset["_Fetch"]) -> bool:
+        """Whether this fetch can only finish after a request of *fetches*.
+
+        That is so when it is one of them, and when it waits for one of them,
+        maybe through other fetches. A finished fetch needs nothing, even if a
+        task that it started is still sending requests.
+        """
+        # This ends, as no request starts a wait for which this is true.
+        return self.is_running() and (
+            self in fetches or any(fetch.needs(fetches) for fetch in self.waiting_for)
+        )
+
+
 def _drop_exception(task: asyncio.Task[BearerToken]) -> None:
     """Mark the exception of a fetch as seen, as nobody may be waiting for it."""
     if not task.cancelled():
@@ -161,9 +186,6 @@ class BearerAuthMiddleware:
     on an origin that another one lists. When two middlewares need a token from
     each other at the same time, one of the requests is sent without it.
 
-    A task that *fetch_token* starts skips this middleware too, for as long as it
-    runs. Start a task that needs the token somewhere else.
-
     The middleware may be shared between sessions, and between event loops that
     run one after the other. It is not thread-safe. Closing a session interrupts
     a token request that uses it, even if requests of other sessions are waiting
@@ -201,9 +223,8 @@ class BearerAuthMiddleware:
         self._token: BearerToken | None = None
         # When the token expires, on the clock of time.monotonic().
         self._expires_at = math.inf
-        self._fetch_task: asyncio.Task[BearerToken] | None = None
-        # The middlewares that the fetch in progress waits for, one per request.
-        self._waiting_for: list[BearerAuthMiddleware] = []
+        # The latest call of fetch_token, running or not.
+        self._fetch: _Fetch | None = None
 
     def _current_token(self) -> BearerToken | None:
         """Return the stored token unless it is about to expire."""
@@ -217,22 +238,15 @@ class BearerAuthMiddleware:
             self._token = None
 
     def _needs_caller(self) -> bool:
-        """Whether a token can only arrive after the current request is done.
+        """Whether a token can only arrive after the current request is done."""
+        return self._fetch is not None and self._fetch.needs(_FETCHING.get())
 
-        That is so when ``fetch_token`` makes the request, and when the fetch in
-        progress waits, maybe through other middlewares, for the one that does.
-        """
-        # This ends, as no request starts a wait for which this is true.
-        return self in _FETCHING.get() or any(
-            middleware._needs_caller() for middleware in self._waiting_for
-        )
-
-    async def _fetch(self, session: ClientSession) -> BearerToken:
+    async def _run_fetch(self, fetch: _Fetch, session: ClientSession) -> BearerToken:
         """Fetch and store a token, or fall back to one that is still valid.
 
         Runs in a task, so in its own context.
         """
-        _FETCHING.set(_FETCHING.get() | {self})
+        _FETCHING.set(_FETCHING.get() | {fetch})
         # The lifetime starts somewhere between the request and its response.
         # Counting from the request can only replace the token too early.
         started = time.monotonic()
@@ -252,20 +266,22 @@ class BearerAuthMiddleware:
 
     async def _wait_for_token(self, session: ClientSession) -> BearerToken:
         """Join the fetch in progress, or start one."""
-        task = self._fetch_task
-        if task is None or task.done():
-            task = self._fetch_task = asyncio.create_task(self._fetch(session))
-            task.add_done_callback(_drop_exception)
-        fetching = _FETCHING.get()
-        for middleware in fetching:
-            middleware._waiting_for.append(self)
+        fetch = self._fetch
+        if fetch is None or not fetch.is_running():
+            fetch = self._fetch = _Fetch()
+            fetch.task = asyncio.create_task(self._run_fetch(fetch, session))
+            fetch.task.add_done_callback(_drop_exception)
+        assert fetch.task is not None
+        callers = _FETCHING.get()
+        for caller in callers:
+            caller.waiting_for.append(fetch)
         try:
             # Unlike awaiting the task, wait() leaves it running on cancellation.
-            await asyncio.wait({task})
+            await asyncio.wait({fetch.task})
         finally:
-            for middleware in fetching:
-                middleware._waiting_for.remove(self)
-        return task.result()
+            for caller in callers:
+                caller.waiting_for.remove(fetch)
+        return fetch.task.result()
 
     async def __call__(
         self,

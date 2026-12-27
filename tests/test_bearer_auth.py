@@ -4,6 +4,7 @@ import asyncio
 import gc
 import io
 import math
+import sys
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 
@@ -555,6 +556,86 @@ async def test_finished_fetch_no_longer_counts_as_waiting(
         clock.now += 100.0
         assert await _status(session, other / "items") == 200
     assert calls == 2
+
+
+async def test_fetch_that_gave_up_waiting(aiohttp_server: AiohttpServer) -> None:
+    """A fetch does not count as waiting after its request has timed out."""
+    first_api, second_api = _Api(), _Api()
+    base = (await aiohttp_server(first_api.app)).make_url("/").origin()
+    other = (await aiohttp_server(second_api.app)).make_url("/").origin()
+    first_gave_up = asyncio.Event()
+    second_is_waiting = asyncio.Event()
+
+    async def fetch_first(session: ClientSession) -> BearerToken:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await _status(session, other / "items")
+        first_gave_up.set()
+        await second_is_waiting.wait()
+        return BearerToken(value="token-0")
+
+    async def fetch_second(session: ClientSession) -> BearerToken:
+        await first_gave_up.wait()
+        second_is_waiting.set()
+        assert await _status(session, base / "items") == 200
+        return BearerToken(value="token-0")
+
+    first = BearerAuthMiddleware(fetch_first, origins=[base])
+    second = BearerAuthMiddleware(fetch_second, origins=[other])
+    async with ClientSession(middlewares=(first, second)) as session:
+        async with asyncio.timeout(10):
+            statuses = await asyncio.gather(
+                _status(session, other / "items"), _status(session, base / "items")
+            )
+    assert list(statuses) == [200, 200]
+    assert first_api.tokens_seen == ["Bearer token-0"] * 2
+
+
+async def test_task_that_outlives_its_fetch(aiohttp_server: AiohttpServer) -> None:
+    """A task left behind by a fetch gets a token and holds up nobody else's."""
+    first_api, second_api = _Api(), _Api()
+    base = (await aiohttp_server(first_api.app)).make_url("/").origin()
+    other = (await aiohttp_server(second_api.app)).make_url("/").origin()
+    first_is_done = asyncio.Event()
+    worker_is_waiting = asyncio.Event()
+    workers: list[asyncio.Task[list[int]]] = []
+
+    async def work(session: ClientSession) -> list[int]:
+        await first_is_done.wait()
+        worker_is_waiting.set()
+        # The first of these joins the fetch that is waiting for this task.
+        return [await _status(session, url / "items") for url in (other, base)]
+
+    async def fetch_first(session: ClientSession) -> BearerToken:
+        workers.append(asyncio.create_task(work(session)))
+        return BearerToken(value="token-0")
+
+    async def fetch_second(session: ClientSession) -> BearerToken:
+        first_is_done.set()
+        await worker_is_waiting.wait()
+        assert await _status(session, base / "items") == 200
+        return BearerToken(value="token-0")
+
+    first = BearerAuthMiddleware(fetch_first, origins=[base])
+    second = BearerAuthMiddleware(fetch_second, origins=[other])
+    async with ClientSession(middlewares=(first, second)) as session:
+        async with asyncio.timeout(10):
+            assert await _status(session, base / "items") == 200
+            assert await _status(session, other / "items") == 200
+            assert await workers[0] == [200, 200]
+    assert first_api.tokens_seen == ["Bearer token-0"] * 3
+    assert second_api.tokens_seen == ["Bearer token-0"] * 2
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Needs eager tasks (3.12+)")
+async def test_eager_tasks(api: _Api, base: URL, session: ClientSession) -> None:
+    """A fetch that starts to run while its task is being created works too."""
+    asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    statuses = await asyncio.gather(
+        *(_status(session, base / "items") for _ in range(3))
+    )
+    assert statuses == [200] * 3
+    assert api.issued == 1
 
 
 async def test_rejection_during_a_fetch_that_waits_for_this_one(
