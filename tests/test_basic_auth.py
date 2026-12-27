@@ -1,5 +1,7 @@
 """Tests for the basic authentication middleware."""
 
+import enum
+
 import pytest
 from aiohttp import ClientSession, hdrs, web
 from pytest_aiohttp import AiohttpServer
@@ -9,6 +11,7 @@ from aiohttp_client_middlewares import (
     BasicAuthMiddleware,
     BearerAuthMiddleware,
     BearerToken,
+    DigestAuthMiddleware,
 )
 
 # The example of RFC 7617, section 2.
@@ -147,14 +150,74 @@ async def test_credentials_for_a_token_endpoint(
     assert other_api.seen == ["Bearer token"]
 
 
-async def test_credentials_are_encoded_as_utf_8(api: _Api, base: URL) -> None:
-    """The second example of the RFC, with a pound sign in the password."""
-    auth = BasicAuthMiddleware("test", "123\N{POUND SIGN}", origins=[base])
+async def test_token_endpoint_on_the_origin_of_the_api(api: _Api, base: URL) -> None:
+    """The documented order gives each request the header that it needs."""
+
+    async def fetch_token(session: ClientSession) -> BearerToken:
+        async with session.post(base / "token") as resp:
+            return BearerToken(value=(await resp.json())["access_token"])
+
+    basic = BasicAuthMiddleware(_LOGIN, _PASSWORD, origins=[base])
+    bearer = BearerAuthMiddleware(fetch_token, origins=[base])
+    async with ClientSession(middlewares=(basic, bearer)) as session:
+        async with session.get(base / "items") as resp:
+            assert resp.status == 200
+
+    assert api.seen == [_HEADER, "Bearer token"]
+
+
+async def test_digest_after_basic(aiohttp_server: AiohttpServer) -> None:
+    """The documented order also works for the retry of digest authentication."""
+    seen: list[str] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        scheme = request.headers[hdrs.AUTHORIZATION].partition(" ")[0]
+        seen.append(scheme)
+        if scheme == "Digest":
+            return web.Response()
+        challenge = 'Digest realm="api", nonce="1", qop="auth", algorithm=SHA-256'
+        return web.Response(status=401, headers={hdrs.WWW_AUTHENTICATE: challenge})
+
+    app = web.Application()
+    app.router.add_get("/", handler)
+    origin = (await aiohttp_server(app)).make_url("/").origin()
+    basic = BasicAuthMiddleware(_LOGIN, _PASSWORD, origins=[origin])
+    digest = DigestAuthMiddleware(_LOGIN, _PASSWORD)
+    async with ClientSession(middlewares=(basic, digest)) as session:
+        async with session.get(origin) as resp:
+            assert resp.status == 200
+
+    assert seen == ["Basic", "Digest"]
+
+
+class _Credential(str, enum.Enum):
+    LOGIN = _LOGIN
+    PASSWORD = _PASSWORD
+
+
+@pytest.mark.parametrize(
+    ("login", "password", "header"),
+    (
+        # The second example of the RFC, with a pound sign in the password.
+        pytest.param(
+            "test", "123\N{POUND SIGN}", "Basic dGVzdDoxMjPCow==", id="not-ascii"
+        ),
+        pytest.param("user", "x:?>", "Basic dXNlcjp4Oj8+", id="colon-and-plus"),
+        pytest.param("user", " a ", "Basic dXNlcjogYSA=", id="spaces"),
+        pytest.param("a", "b" * 58, "Basic YTpi" + "YmJi" * 19, id="long"),
+        pytest.param(_Credential.LOGIN, _Credential.PASSWORD, _HEADER, id="enum"),
+    ),
+)
+async def test_encoding_of_the_credentials(
+    api: _Api, base: URL, login: str, password: str, header: str
+) -> None:
+    """The server gets the credentials as they are, in standard Base64."""
+    auth = BasicAuthMiddleware(login, password, origins=[base])
     async with ClientSession(middlewares=(auth,)) as session:
         async with session.get(base / "items") as resp:
             assert resp.status == 200
 
-    assert api.seen == ["Basic dGVzdDoxMjPCow=="]
+    assert api.seen == [header]
 
 
 @pytest.mark.parametrize(
@@ -175,6 +238,24 @@ def test_credentials_must_be_strings(login: str, password: str, message: str) ->
     """An unset environment variable is not sent as the word "None"."""
     with pytest.raises(TypeError, match=message):
         BasicAuthMiddleware(login, password, origins=["https://api.example"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    ("secret\n", "\0secret", "secret\x7f", "secret\udcff"),
+    ids=("newline", "null", "delete", "surrogate"),
+)
+def test_forbidden_characters_are_refused(value: str) -> None:
+    """The error names the argument, and nothing in it has the value."""
+    message = "must not have control characters, such as a newline, or surrogates$"
+    with pytest.raises(ValueError, match=f"^login {message}") as login_error:
+        BasicAuthMiddleware(value, "", origins=["https://api.example"])
+    with pytest.raises(ValueError, match=f"^password {message}") as password_error:
+        BasicAuthMiddleware("user", value, origins=["https://api.example"])
+
+    for error in (login_error.value, password_error.value):
+        assert "secret" not in repr(error)
+        assert error.__context__ is None
 
 
 def test_colon_in_the_login_is_refused() -> None:

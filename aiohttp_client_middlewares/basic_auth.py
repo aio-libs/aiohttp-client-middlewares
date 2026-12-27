@@ -5,12 +5,17 @@ explicit list of origins, redirects included.
 """
 
 import base64
+import re
 from collections.abc import Iterable
 
 from aiohttp import ClientHandlerType, ClientRequest, ClientResponse, hdrs
 from yarl import URL
 
 from ._origins import Origins
+
+# RFC 7617 forbids control characters. Surrogates cannot be encoded: they are
+# what os.environ has for bytes that are not text.
+_FORBIDDEN_CHARACTER = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
 
 
 class BasicAuthMiddleware:
@@ -25,8 +30,16 @@ class BasicAuthMiddleware:
     origins separately.
 
     For the listed origins the middleware replaces any ``Authorization``
-    header. To send a single request without it, pass the other middlewares of
+    header, including the one that the ``auth`` argument of a request sets. To
+    send a single request without the credentials, pass the other middlewares of
     the session as the ``middlewares`` argument, or ``()`` if there are none.
+    :meth:`~aiohttp.ClientSession.ws_connect` does not have that argument, so use
+    another session there.
+
+    If another authentication middleware covers the same origin, list this one
+    before it, as the last one sets the header. That is the case for a
+    :class:`BearerAuthMiddleware` whose token endpoint is on the origin of the
+    API and takes basic authentication.
 
     To use different credentials for different origins, add one middleware for
     each to the session.
@@ -38,8 +51,10 @@ class BasicAuthMiddleware:
     :raises TypeError: if ``login`` or ``password`` is not a string, for example
         ``None`` from an environment variable that is not set, or if ``origins``
         is a single string or URL.
-    :raises ValueError: if ``login`` has a colon, or if ``origins`` is empty or
-        has an item that is not an origin.
+    :raises ValueError: if ``login`` has a colon, if ``login`` or ``password``
+        has a control character, for example the newline at the end of a file, or
+        a character that UTF-8 cannot encode, or if ``origins`` is empty or has
+        an item that is not an origin.
     """
 
     def __init__(
@@ -53,10 +68,16 @@ class BasicAuthMiddleware:
         for name, value in (("login", login), ("password", password)):
             if not isinstance(value, str):
                 raise TypeError(f"{name} must be a string, got {type(value).__name__}")
+            if _FORBIDDEN_CHARACTER.search(value):
+                raise ValueError(
+                    f"{name} must not have control characters, such as a newline, "
+                    "or surrogates"
+                )
         if ":" in login:
             raise ValueError("login must not have a colon")
         self._origins = Origins(origins)
-        credentials = base64.b64encode(f"{login}:{password}".encode())
+        # Not an f-string, which has the name of an enum member, not its value.
+        credentials = base64.b64encode(":".join((login, password)).encode())
         self._header = f"Basic {credentials.decode()}"
 
     async def __call__(

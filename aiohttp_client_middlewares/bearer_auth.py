@@ -149,6 +149,8 @@ class BearerAuthMiddleware:
     For the listed origins the middleware replaces any ``Authorization``
     header. To send a single request without it, pass the other middlewares of
     the session as the ``middlewares`` argument, or ``()`` if there are none.
+    :meth:`~aiohttp.ClientSession.ws_connect` does not have that argument, so use
+    another session there.
 
     **Fetching tokens**
 
