@@ -5,11 +5,12 @@ import gc
 import io
 import math
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from types import SimpleNamespace
 
 import pytest
 from aiohttp import (
+    ClientConnectionError,
     ClientResponseError,
     ClientSession,
     ClientTimeout,
@@ -35,6 +36,7 @@ class _Api:
         self.expires_in: float | None = None
         self.redirect_to = ""
         self.rejection = b"rejected"
+        self.rejection_status = 401
         self.app = web.Application()
         self.app.router.add_route("*", "/items", self.items)
         self.app.router.add_post("/token", self.token)
@@ -44,7 +46,7 @@ class _Api:
         authorization = request.headers.get(hdrs.AUTHORIZATION)
         self.seen.append((authorization, await request.read()))
         if authorization != f"Bearer {self.valid}":
-            return web.Response(status=401, body=self.rejection)
+            return web.Response(status=self.rejection_status, body=self.rejection)
         return web.Response(text="OK")
 
     async def token(self, request: web.Request) -> web.Response:
@@ -61,6 +63,24 @@ class _Api:
     @property
     def tokens_seen(self) -> list[str | None]:
         return [authorization for authorization, _ in self.seen]
+
+
+class _FakeFetch:
+    """A ``fetch_token`` that can be made to fail, and counts its calls."""
+
+    def __init__(self, api: _Api, *, expires_in: float | None = None) -> None:
+        self._api = api
+        self._expires_in = expires_in
+        self.calls = 0
+        self.error: BaseException | None = None
+
+    async def __call__(self, session: ClientSession) -> BearerToken:
+        self.calls += 1
+        # Let the other requests join this call.
+        await asyncio.sleep(0)
+        if self.error is not None:
+            raise self.error
+        return BearerToken(value=self._api.valid, expires_in=self._expires_in)
 
 
 class _FakeClock:
@@ -116,6 +136,10 @@ async def session(middleware: BearerAuthMiddleware) -> AsyncIterator[ClientSessi
         middlewares=(middleware,), timeout=ClientTimeout(total=10)
     ) as client:
         yield client
+
+
+# What the middleware needs of a session when nothing is sent.
+_OPEN_SESSION = SimpleNamespace(closed=False)
 
 
 async def _status(session: ClientSession, url: URL) -> int:
@@ -178,6 +202,33 @@ async def test_token_is_replaced_before_it_expires(
     assert api.tokens_seen == ["Bearer token-1", f"Bearer token-{issued}"]
 
 
+@pytest.mark.parametrize(
+    ("leeway", "expires_in", "elapsed", "calls"),
+    (
+        pytest.param(10.0, 100.0, 89.9, 1, id="before-leeway"),
+        pytest.param(10.0, 100.0, 90.0, 2, id="within-leeway"),
+        pytest.param(0.0, 0, 0.0, 2, id="no-lifetime"),
+    ),
+)
+async def test_leeway(
+    api: _Api,
+    base: URL,
+    clock: _FakeClock,
+    leeway: float,
+    expires_in: float,
+    elapsed: float,
+    calls: int,
+) -> None:
+    """The leeway can be set, and a lifetime of zero is not an unknown one."""
+    fetch_token = _FakeFetch(api, expires_in=expires_in)
+    auth = BearerAuthMiddleware(fetch_token, origins=[base], leeway=leeway)
+    async with ClientSession(middlewares=(auth,)) as session:
+        await _status(session, base / "items")
+        clock.now += elapsed
+        await _status(session, base / "items")
+    assert fetch_token.calls == calls
+
+
 async def test_token_without_a_lifetime_is_kept(
     api: _Api, base: URL, session: ClientSession, clock: _FakeClock
 ) -> None:
@@ -235,6 +286,20 @@ async def test_rejected_token_is_replaced(
     ]
 
 
+@pytest.mark.parametrize("status", (400, 403, 407, 500))
+async def test_other_statuses_are_returned(
+    api: _Api, base: URL, session: ClientSession, status: int
+) -> None:
+    """Only a 401 response replaces the token and sends the request again."""
+    await _status(session, base / "items")
+    api.valid = "revoked"
+    api.rejection_status = status
+    async with session.post(base / "items", data=b"data") as resp:
+        assert resp.status == status
+    assert api.tokens_seen == ["Bearer token-1"] * 2
+    assert api.issued == 1
+
+
 async def test_concurrent_rejections_share_one_fetch(
     api: _Api, base: URL, session: ClientSession
 ) -> None:
@@ -248,8 +313,16 @@ async def test_concurrent_rejections_share_one_fetch(
     assert api.issued == 2
 
 
+@pytest.mark.parametrize(
+    "tokens",
+    (
+        pytest.param([BearerToken(value=value) for value in "12"], id="other-token"),
+        # A server can reject a token for a while only.
+        pytest.param([BearerToken(value="1")] * 2, id="same-token"),
+    ),
+)
 async def test_late_rejection_uses_the_token_fetched_meanwhile(
-    aiohttp_server: AiohttpServer,
+    aiohttp_server: AiohttpServer, tokens: list[BearerToken]
 ) -> None:
     """A 401 for an old token does not discard the new one."""
     release = asyncio.Event()
@@ -257,24 +330,23 @@ async def test_late_rejection_uses_the_token_fetched_meanwhile(
     seen: list[tuple[str, str]] = []
 
     async def handler(request: web.Request) -> web.Response:
-        authorization = request.headers[hdrs.AUTHORIZATION]
-        seen.append((request.path, authorization))
-        if authorization == "Bearer 1" and request.path != "/first":
-            if request.path == "/slow":
-                arrived.set()
-                await release.wait()
-            return web.Response(status=401)
-        return web.Response()
+        is_resend = request.path in dict(seen)
+        seen.append((request.path, request.headers[hdrs.AUTHORIZATION]))
+        if is_resend or request.path == "/first":
+            return web.Response()
+        if request.path == "/slow":
+            arrived.set()
+            await release.wait()
+        return web.Response(status=401)
 
     app = web.Application()
     app.router.add_get("/{name}", handler)
     base = (await aiohttp_server(app)).make_url("/")
-    calls = 0
+    unused = list(tokens)
 
     async def fetch_token(session: ClientSession) -> BearerToken:
-        nonlocal calls
-        calls += 1
-        return BearerToken(value=str(calls))
+        # This fails if there is a third call.
+        return unused.pop(0)
 
     auth = BearerAuthMiddleware(fetch_token, origins=[base])
     async with ClientSession(middlewares=(auth,)) as session:
@@ -284,8 +356,7 @@ async def test_late_rejection_uses_the_token_fetched_meanwhile(
         assert await _status(session, base / "fast") == 200
         release.set()
         assert await slow == 200
-    assert calls == 2
-    assert seen[-1] == ("/slow", "Bearer 2")
+    assert seen[-1] == ("/slow", f"Bearer {tokens[1].value}")
 
 
 async def test_second_rejection_is_returned(
@@ -399,6 +470,20 @@ async def test_redirect_to_a_listed_origin_gets_a_token(
     assert api.tokens_seen == ["Bearer token-1"]
 
 
+async def test_every_listed_origin_gets_the_token(
+    api: _Api, base: URL, aiohttp_server: AiohttpServer
+) -> None:
+    """One token serves all the origins."""
+    other = _Api()
+    other_base = (await aiohttp_server(other.app)).make_url("/").origin()
+    fetch_token = _FakeFetch(api)
+    auth = BearerAuthMiddleware(fetch_token, origins=[base, other_base])
+    async with ClientSession(middlewares=(auth,)) as session:
+        assert await _status(session, base / "items") == 200
+        assert await _status(session, other_base / "items") == 200
+    assert fetch_token.calls == 1
+
+
 @pytest.mark.parametrize(
     "origin",
     (
@@ -435,7 +520,7 @@ async def test_origin_matching(origin: str | URL, url: str, is_listed: bool) -> 
     async def handler(request: object) -> object:
         return response
 
-    request = SimpleNamespace(url=URL(url), headers=headers, session=None)
+    request = SimpleNamespace(url=URL(url), headers=headers, session=_OPEN_SESSION)
     result: object = await auth(request, handler)  # type: ignore[arg-type]
     assert result is response
     assert headers == ({"Authorization": "Bearer secret"} if is_listed else {})
@@ -498,196 +583,55 @@ async def test_two_middlewares_that_need_each_other(
             assert await _status(session, base / "items") == 200
 
 
-@pytest.mark.parametrize("count", (2, 3))
-async def test_concurrent_fetches_that_need_each_other(
-    aiohttp_server: AiohttpServer, count: int
+async def test_fetch_can_use_the_token_of_another_middleware(
+    api: _Api, base: URL, aiohttp_server: AiohttpServer
 ) -> None:
-    """Fetches that wait for each other in a circle do not deadlock."""
-    apis = [_Api() for _ in range(count)]
-    bases = [(await aiohttp_server(api.app)).make_url("/").origin() for api in apis]
-    calls: list[int] = []
+    """Only the middleware that fetches is skipped, as a login may need a token."""
+    login = _Api()
+    login_base = (await aiohttp_server(login.app)).make_url("/").origin()
 
-    def make_middleware(index: int) -> BearerAuthMiddleware:
-        async def fetch_token(session: ClientSession) -> BearerToken:
-            calls.append(index)
-            await _status(session, bases[(index + 1) % count] / "items")
-            return BearerToken(value="token-0")
+    async def fetch_token(session: ClientSession) -> BearerToken:
+        assert await _status(session, login_base / "items") == 200
+        return BearerToken(value=api.valid)
 
-        return BearerAuthMiddleware(fetch_token, origins=[bases[index]])
-
-    middlewares = tuple(make_middleware(index) for index in range(count))
-    async with ClientSession(middlewares=middlewares) as session:
-        async with asyncio.timeout(10):
-            statuses = await asyncio.gather(
-                *(_status(session, base / "items") for base in bases)
-            )
-    assert statuses == [200] * count
-    assert sorted(calls) == list(range(count))
-    # Only the request that closes the circle goes without a token.
-    seen = [token for api in apis for token in api.tokens_seen]
-    assert seen.count(None) == 1
-
-
-async def test_finished_fetch_no_longer_counts_as_waiting(
-    aiohttp_server: AiohttpServer, clock: _FakeClock
-) -> None:
-    """A fetch gets the token of a middleware that once waited for its own."""
-    first_api, second_api = _Api(), _Api()
-    base = (await aiohttp_server(first_api.app)).make_url("/").origin()
-    other = (await aiohttp_server(second_api.app)).make_url("/").origin()
-
-    async def fetch_first(session: ClientSession) -> BearerToken:
-        await _status(session, other / "items")
-        return BearerToken(value="token-0")
-
-    calls = 0
-
-    async def fetch_second(session: ClientSession) -> BearerToken:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            assert await _status(session, base / "items") == 200
-        return BearerToken(value="token-0", expires_in=100.0)
-
-    first = BearerAuthMiddleware(fetch_first, origins=[base])
-    second = BearerAuthMiddleware(fetch_second, origins=[other])
+    first = BearerAuthMiddleware(fetch_token, origins=[base])
+    second = BearerAuthMiddleware(_FakeFetch(login), origins=[login_base])
     async with ClientSession(middlewares=(first, second)) as session:
         assert await _status(session, base / "items") == 200
-        clock.now += 100.0
-        assert await _status(session, other / "items") == 200
-    assert calls == 2
+    assert login.tokens_seen == ["Bearer token-0"]
 
 
-async def test_fetch_that_gave_up_waiting(aiohttp_server: AiohttpServer) -> None:
-    """A fetch does not count as waiting after its request has timed out."""
-    first_api, second_api = _Api(), _Api()
-    base = (await aiohttp_server(first_api.app)).make_url("/").origin()
-    other = (await aiohttp_server(second_api.app)).make_url("/").origin()
-    first_gave_up = asyncio.Event()
-    second_is_waiting = asyncio.Event()
+async def test_task_that_outlives_its_fetch(api: _Api, base: URL) -> None:
+    """A task that a fetch leaves behind gets a token like any other."""
+    is_done = asyncio.Event()
+    workers: list[asyncio.Task[int]] = []
 
-    async def fetch_first(session: ClientSession) -> BearerToken:
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.01):
-                await _status(session, other / "items")
-        first_gave_up.set()
-        await second_is_waiting.wait()
-        return BearerToken(value="token-0")
+    async def work(session: ClientSession) -> int:
+        await is_done.wait()
+        return await _status(session, base / "items")
 
-    async def fetch_second(session: ClientSession) -> BearerToken:
-        await first_gave_up.wait()
-        second_is_waiting.set()
-        assert await _status(session, base / "items") == 200
-        return BearerToken(value="token-0")
-
-    first = BearerAuthMiddleware(fetch_first, origins=[base])
-    second = BearerAuthMiddleware(fetch_second, origins=[other])
-    async with ClientSession(middlewares=(first, second)) as session:
-        async with asyncio.timeout(10):
-            statuses = await asyncio.gather(
-                _status(session, other / "items"), _status(session, base / "items")
-            )
-    assert list(statuses) == [200, 200]
-    assert first_api.tokens_seen == ["Bearer token-0"] * 2
-
-
-async def test_task_that_outlives_its_fetch(aiohttp_server: AiohttpServer) -> None:
-    """A task left behind by a fetch gets a token and holds up nobody else's."""
-    first_api, second_api = _Api(), _Api()
-    base = (await aiohttp_server(first_api.app)).make_url("/").origin()
-    other = (await aiohttp_server(second_api.app)).make_url("/").origin()
-    first_is_done = asyncio.Event()
-    worker_is_waiting = asyncio.Event()
-    workers: list[asyncio.Task[list[int]]] = []
-
-    async def work(session: ClientSession) -> list[int]:
-        await first_is_done.wait()
-        worker_is_waiting.set()
-        # The first of these joins the fetch that is waiting for this task.
-        return [await _status(session, url / "items") for url in (other, base)]
-
-    async def fetch_first(session: ClientSession) -> BearerToken:
+    async def fetch_token(session: ClientSession) -> BearerToken:
         workers.append(asyncio.create_task(work(session)))
-        return BearerToken(value="token-0")
+        return BearerToken(value=api.valid)
 
-    async def fetch_second(session: ClientSession) -> BearerToken:
-        first_is_done.set()
-        await worker_is_waiting.wait()
+    auth = BearerAuthMiddleware(fetch_token, origins=[base])
+    async with ClientSession(middlewares=(auth,)) as session:
         assert await _status(session, base / "items") == 200
-        return BearerToken(value="token-0")
-
-    first = BearerAuthMiddleware(fetch_first, origins=[base])
-    second = BearerAuthMiddleware(fetch_second, origins=[other])
-    async with ClientSession(middlewares=(first, second)) as session:
-        async with asyncio.timeout(10):
-            assert await _status(session, base / "items") == 200
-            assert await _status(session, other / "items") == 200
-            assert await workers[0] == [200, 200]
-    assert first_api.tokens_seen == ["Bearer token-0"] * 3
-    assert second_api.tokens_seen == ["Bearer token-0"] * 2
+        is_done.set()
+        assert await workers[0] == 200
+    assert len(workers) == 1
 
 
-@pytest.mark.skipif(sys.version_info < (3, 12), reason="Needs eager tasks (3.12+)")
-async def test_eager_tasks(api: _Api, base: URL, session: ClientSession) -> None:
-    """A fetch that starts to run while its task is being created works too."""
-    asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
-    statuses = await asyncio.gather(
-        *(_status(session, base / "items") for _ in range(3))
-    )
-    assert statuses == [200] * 3
-    assert api.issued == 1
+if sys.version_info >= (3, 12):  # For mypy, which does not read skip marks.
 
-
-async def test_rejection_during_a_fetch_that_waits_for_this_one(
-    aiohttp_server: AiohttpServer,
-) -> None:
-    """A fetch gets the 401 when the new token depends on that very fetch."""
-    second_fetch = asyncio.Event()
-    is_revoked = False
-    paths: list[str] = []
-
-    async def handler(request: web.Request) -> web.Response:
-        paths.append(request.path)
-        if request.path == "/from-first":
-            # Answer once the second fetch waits for the first one.
-            await second_fetch.wait()
-        is_rejected = is_revoked and request.headers[hdrs.AUTHORIZATION] == "Bearer 1"
-        return web.Response(status=401 if is_rejected else 200)
-
-    def make_app() -> web.Application:
-        app = web.Application()
-        app.router.add_get("/{path}", handler)
-        return app
-
-    base = (await aiohttp_server(make_app())).make_url("/").origin()
-    other = (await aiohttp_server(make_app())).make_url("/").origin()
-    statuses: list[int] = []
-    calls = 0
-
-    async def fetch_first(session: ClientSession) -> BearerToken:
-        statuses.append(await _status(session, other / "from-first"))
-        return BearerToken(value="first")
-
-    async def fetch_second(session: ClientSession) -> BearerToken:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            second_fetch.set()
-            await _status(session, base / "from-second")
-        return BearerToken(value=str(calls))
-
-    first = BearerAuthMiddleware(fetch_first, origins=[base])
-    second = BearerAuthMiddleware(fetch_second, origins=[other])
-    async with ClientSession(middlewares=(first, second)) as session:
-        async with asyncio.timeout(10):
-            assert await _status(session, other / "warm-up") == 200
-            is_revoked = True
-            waiting = asyncio.create_task(_status(session, base / "items"))
-            while "/from-first" not in paths:
-                await asyncio.sleep(0.001)
-            assert await _status(session, other / "items") == 200
-            assert await waiting == 200
-    assert statuses == [401]
+    async def test_eager_tasks(api: _Api, base: URL, session: ClientSession) -> None:
+        """A fetch that starts to run while its task is being created works too."""
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+        statuses = await asyncio.gather(
+            *(_status(session, base / "items") for _ in range(3))
+        )
+        assert statuses == [200] * 3
+        assert api.issued == 1
 
 
 async def test_fetch_error_reaches_every_waiter(api: _Api, base: URL) -> None:
@@ -713,32 +657,20 @@ async def test_fetch_error_reaches_every_waiter(api: _Api, base: URL) -> None:
         assert await _status(session, base / "items") == 200
 
 
-class _FailingFetch:
-    """A ``fetch_token`` that can be made to fail, and counts its calls."""
-
-    def __init__(self, api: _Api) -> None:
-        self._api = api
-        self.calls = 0
-        self.is_failing = False
-
-    async def __call__(self, session: ClientSession) -> BearerToken:
-        self.calls += 1
-        # Let the other requests join this call.
-        await asyncio.sleep(0)
-        if self.is_failing:
-            raise ValueError("no token")
-        return BearerToken(value=self._api.valid, expires_in=100.0)
-
-
+@pytest.mark.parametrize(
+    "error",
+    (ValueError("no token"), ClientConnectionError("lost"), asyncio.CancelledError()),
+    ids=repr,
+)
 async def test_failed_renewal_keeps_a_valid_token(
-    api: _Api, base: URL, clock: _FakeClock
+    api: _Api, base: URL, clock: _FakeClock, error: BaseException
 ) -> None:
     """A renewal can fail within the leeway, and each new request repeats it."""
-    fetch_token = _FailingFetch(api)
+    fetch_token = _FakeFetch(api, expires_in=100.0)
     auth = BearerAuthMiddleware(fetch_token, origins=[base])
     async with ClientSession(middlewares=(auth,)) as session:
         await _status(session, base / "items")
-        fetch_token.is_failing = True
+        fetch_token.error = error
 
         clock.now += 99.9
         statuses = await asyncio.gather(
@@ -750,10 +682,13 @@ async def test_failed_renewal_keeps_a_valid_token(
         assert fetch_token.calls == 3
 
         clock.now += 0.1
-        with pytest.raises(ValueError, match=r"^no token$"):
+        with pytest.raises(
+            (ValueError, ClientConnectionError),
+            match=r"^(no token|lost|The token request was cancelled)$",
+        ):
             await _status(session, base / "items")
 
-        fetch_token.is_failing = False
+        fetch_token.error = None
         assert await _status(session, base / "items") == 200
 
 
@@ -761,11 +696,11 @@ async def test_failed_renewal_does_not_keep_a_rejected_token(
     api: _Api, base: URL, clock: _FakeClock
 ) -> None:
     """A token that is kept after a failed renewal can still be rejected."""
-    fetch_token = _FailingFetch(api)
+    fetch_token = _FakeFetch(api, expires_in=100.0)
     auth = BearerAuthMiddleware(fetch_token, origins=[base])
     async with ClientSession(middlewares=(auth,)) as session:
         await _status(session, base / "items")
-        fetch_token.is_failing = True
+        fetch_token.error = ValueError("no token")
         clock.now += 80.0
         api.valid = "token-1"
 
@@ -775,9 +710,143 @@ async def test_failed_renewal_does_not_keep_a_rejected_token(
         assert fetch_token.calls == 3
         assert api.tokens_seen == ["Bearer token-0"] * 2
 
-        fetch_token.is_failing = False
+        fetch_token.error = None
         assert await _status(session, base / "items") == 200
     assert api.tokens_seen[2:] == ["Bearer token-1"]
+
+
+async def test_failed_renewal_does_not_keep_a_token_rejected_meanwhile(
+    aiohttp_server: AiohttpServer, clock: _FakeClock
+) -> None:
+    """A rejection that arrives during the renewal counts too."""
+    is_sent, is_renewing, reject, fail = (asyncio.Event() for _ in range(4))
+
+    async def handler(request: web.Request) -> web.Response:
+        if request.path == "/slow":
+            is_sent.set()
+            await reject.wait()
+            return web.Response(status=401)
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_route("*", "/{name}", handler)
+    base = (await aiohttp_server(app)).make_url("/")
+    calls = 0
+
+    async def fetch_token(session: ClientSession) -> BearerToken:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return BearerToken(value="token-0", expires_in=100.0)
+        is_renewing.set()
+        await fail.wait()
+        raise ValueError("no token")
+
+    auth = BearerAuthMiddleware(fetch_token, origins=[base])
+    async with ClientSession(middlewares=(auth,)) as session:
+        await _status(session, base / "first")
+        slow = asyncio.create_task(session.post(base / "slow", data=_stream()))
+        await is_sent.wait()
+        clock.now += 80.0
+        waiting = asyncio.create_task(_status(session, base / "waiting"))
+        await is_renewing.wait()
+        reject.set()
+        # Its body cannot be sent again, so it does not wait for the renewal.
+        assert (await slow).status == 401
+        fail.set()
+        with pytest.raises(ValueError, match=r"^no token$"):
+            await waiting
+    assert calls == 2
+
+
+@pytest.mark.parametrize(
+    "has_valid_token",
+    (pytest.param(True, id="valid-token"), pytest.param(False, id="no-token")),
+)
+async def test_closed_session_does_not_cancel_other_requests(
+    aiohttp_server: AiohttpServer, clock: _FakeClock, has_valid_token: bool
+) -> None:
+    """Closing the session that fetches is an error for others, or no problem.
+
+    A task group ignores a task that raises ``CancelledError``, so a request
+    that did so would disappear without an error.
+    """
+    is_connected, is_fetching, finish = (asyncio.Event() for _ in range(3))
+
+    async def handler(request: web.Request) -> web.Response:
+        if request.path == "/hang":
+            is_connected.set()
+            await finish.wait()
+        return web.json_response({"access_token": "token-0"})
+
+    app = web.Application()
+    app.router.add_get("/{name}", handler)
+    base = (await aiohttp_server(app)).make_url("/")
+
+    async def fetch_token(session: ClientSession) -> BearerToken:
+        is_fetching.set()
+        async with session.get(base / "token") as resp:
+            data = await resp.json()
+        return BearerToken(value=data["access_token"], expires_in=100.0)
+
+    auth = BearerAuthMiddleware(fetch_token, origins=[base])
+    statuses: list[int] = []
+
+    async def send(session: ClientSession) -> None:
+        statuses.append(await _status(session, base / "items"))
+
+    async with ClientSession(middlewares=(auth,)) as other:
+        # With its only connection in use, the token request has to queue.
+        session = ClientSession(middlewares=(auth,), connector=TCPConnector(limit=1))
+        if has_valid_token:
+            await send(other)
+            clock.now += 80.0
+            is_fetching.clear()
+        hanging = asyncio.create_task(session.get(base / "hang", middlewares=()))
+        await is_connected.wait()
+        closed = asyncio.create_task(send(session))
+        await is_fetching.wait()
+
+        async def close() -> None:
+            await asyncio.sleep(0)
+            await session.close()
+
+        try:
+            async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+                group.create_task(send(other))
+                group.create_task(close())
+        except* ClientConnectionError as group_err:
+            errors = [str(error) for error in group_err.exceptions]
+        else:
+            errors = []
+        with pytest.raises(ClientConnectionError):
+            await closed
+        finish.set()
+        await asyncio.wait({hanging})
+        assert hanging.exception() is not None
+    if has_valid_token:
+        assert (statuses, errors) == ([200, 200], [])
+    else:
+        assert (statuses, errors) == ([], ["The token request was cancelled"])
+
+
+async def test_session_closed_while_a_request_waits(base: URL) -> None:
+    """The request fails with the error that :mod:`aiohttp` uses for this."""
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def fetch_token(session: ClientSession) -> BearerToken:
+        started.set()
+        await finish.wait()
+        return BearerToken(value="token-0")
+
+    auth = BearerAuthMiddleware(fetch_token, origins=[base])
+    async with ClientSession(middlewares=(auth,)) as session:
+        waiting = asyncio.create_task(_status(session, base / "items"))
+        await started.wait()
+    finish.set()
+    with pytest.raises(ClientConnectionError, match=r"^Session is closed$"):
+        await waiting
 
 
 async def test_cancelled_request_does_not_interrupt_the_fetch(
@@ -840,7 +909,20 @@ async def test_fetch_error_without_waiters_is_not_logged(base: URL) -> None:
     assert not logged
 
 
-def test_middleware_survives_its_event_loop(caplog: pytest.LogCaptureFixture) -> None:
+def _run_and_close(main: Coroutine[object, object, object]) -> object:
+    """Run *main* like code that does not cancel the tasks that are left."""
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(main)
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("run", (asyncio.run, _run_and_close))
+def test_middleware_survives_its_event_loop(
+    caplog: pytest.LogCaptureFixture,
+    run: Callable[[Coroutine[object, object, object]], object],
+) -> None:
     """A fetch cut short by the end of a loop does not block the next loop."""
     hang = True
     response = SimpleNamespace(status=200)
@@ -857,16 +939,16 @@ def test_middleware_survives_its_event_loop(caplog: pytest.LogCaptureFixture) ->
 
     async def send() -> object:
         request = SimpleNamespace(
-            url=URL("https://api.example"), headers={}, session=None
+            url=URL("https://api.example"), headers={}, session=_OPEN_SESSION
         )
         async with asyncio.timeout(0.01 if hang else 10):
             return await auth(request, handler)  # type: ignore[arg-type]
 
     with pytest.raises(TimeoutError):
-        asyncio.run(send())
+        run(send())
     assert not caplog.records
     hang = False
-    assert asyncio.run(send()) is response
+    assert run(send()) is response
 
 
 async def _no_fetch(session: ClientSession) -> BearerToken:
