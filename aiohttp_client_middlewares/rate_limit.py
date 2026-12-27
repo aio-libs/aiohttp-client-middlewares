@@ -217,7 +217,9 @@ class RateLimitMiddleware:
     :class:`~aiohttp_client_middlewares.DigestAuthMiddleware` replaying a
     request after a 401) re-invokes only the middlewares listed *after* it.
     List ``RateLimitMiddleware`` last so that every request hitting the wire
-    -- including such replays -- is throttled.
+    -- including such replays -- is throttled. Only
+    :class:`~aiohttp_client_middlewares.RequestSigningMiddleware` goes after it,
+    as a signature should not get old while the request waits.
 
     :param limiter: The :class:`RateLimiter` to throttle with --
         for example ``TokenBucket(rate=5.0, burst=2)``. With

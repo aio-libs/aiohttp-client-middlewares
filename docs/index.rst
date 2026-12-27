@@ -12,6 +12,8 @@ This package collects ready-to-use middlewares for
   authentication for a list of origins.
 - :class:`~aiohttp_client_middlewares.BearerAuthMiddleware` -- bearer token
   authentication with automatic token refresh.
+- :class:`~aiohttp_client_middlewares.RequestSigningMiddleware` -- request
+  signing with your own function for a list of origins.
 - :class:`~aiohttp_client_middlewares.RateLimitMiddleware` -- client-side
   token-bucket rate limiting.
 
@@ -49,9 +51,16 @@ Bearer token authentication, here with the :brand:`OAuth` 2.0 refresh token gran
    :lines: 2-
    :dedent:
 
+Request signing, for an API that takes the signature in a header:
+
+.. literalinclude:: code/index.py
+   :pyobject: request_signing_example
+   :lines: 2-
+   :dedent:
+
 Client-side rate limiting (when combined with other middlewares, list the
 limiter last so that internal replays, such as digest's 401 handshake, are
-throttled too):
+throttled too; only request signing goes after it):
 
 .. literalinclude:: code/index.py
    :pyobject: rate_limit_example

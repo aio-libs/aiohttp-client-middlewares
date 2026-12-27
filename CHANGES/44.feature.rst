@@ -1,0 +1,3 @@
+Added :class:`~aiohttp_client_middlewares.RequestSigningMiddleware`, which signs
+the requests to a list of origins with a function that you provide
+-- by :user:`rodrigobnogueira`.

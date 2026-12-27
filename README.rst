@@ -34,6 +34,8 @@ ready-to-use *client* middlewares for ``aiohttp``. It currently provides:
   only to a list of origins.
 - ``BearerAuthMiddleware`` -- bearer token authentication that fetches a new
   token when the current one expires or is rejected.
+- ``RequestSigningMiddleware`` -- signs each request to a list of origins with
+  your own function, on every attempt.
 - ``RateLimitMiddleware`` -- client-side rate limiting with a pluggable
   algorithm (a token bucket is included) and optional per-domain limiters.
 

@@ -1,6 +1,10 @@
 """Quickstart examples included into the index page."""
 
-from aiohttp import ClientSession
+import hashlib
+import hmac
+import time
+
+from aiohttp import ClientRequest, ClientSession
 
 from aiohttp_client_middlewares import (
     BasicAuthMiddleware,
@@ -8,6 +12,7 @@ from aiohttp_client_middlewares import (
     BearerToken,
     DigestAuthMiddleware,
     RateLimitMiddleware,
+    RequestSigningMiddleware,
     TokenBucket,
 )
 
@@ -51,6 +56,21 @@ async def bearer_auth_example() -> None:
     bearer_auth = BearerAuthMiddleware(fetch_token, origins=["https://api.example.com"])
     async with ClientSession(middlewares=(bearer_auth,)) as session:
         async with session.get("https://api.example.com/items") as resp:
+            resp.raise_for_status()
+            print(await resp.json())
+
+
+async def request_signing_example() -> None:
+    def sign(request: ClientRequest, body: bytes) -> None:
+        timestamp = str(int(time.time()))
+        message = f"{timestamp}{request.method}{request.url.raw_path_qs}".encode()
+        signature = hmac.new(b"secret", message + body, hashlib.sha256)
+        request.headers["X-Timestamp"] = timestamp
+        request.headers["X-Signature"] = signature.hexdigest()
+
+    signing = RequestSigningMiddleware(sign, origins=["https://api.example.com"])
+    async with ClientSession(middlewares=(signing,)) as session:
+        async with session.post("https://api.example.com/items", json={"a": 1}) as resp:
             resp.raise_for_status()
             print(await resp.json())
 

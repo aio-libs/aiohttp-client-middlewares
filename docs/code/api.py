@@ -1,8 +1,31 @@
-"""Usage example for :class:`RateLimitMiddleware`."""
+"""Usage examples for the API reference."""
 
-from aiohttp import ClientSession
+import hashlib
+import hmac
+import time
 
-from aiohttp_client_middlewares import RateLimitMiddleware, TokenBucket
+from aiohttp import ClientRequest, ClientSession
+
+from aiohttp_client_middlewares import (
+    RateLimitMiddleware,
+    RequestSigningMiddleware,
+    TokenBucket,
+)
+
+
+async def request_signing_usage() -> None:
+    def sign(request: ClientRequest, body: bytes) -> None:
+        url = request.url.extend_query(timestamp=int(time.time() * 1000))
+        message = url.raw_query_string.encode() + body
+        signature = hmac.new(b"secret", message, hashlib.sha256).hexdigest()
+        request.url = url.extend_query(signature=signature)
+
+    signing = RequestSigningMiddleware(sign, origins=["https://api.example.com"])
+    async with ClientSession(middlewares=(signing,)) as session:
+        async with session.get(
+            "https://api.example.com/orders", params={"symbol": "BTCUSDT"}
+        ) as resp:
+            assert resp.status == 200
 
 
 async def rate_limit_usage() -> None:

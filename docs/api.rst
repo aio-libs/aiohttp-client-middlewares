@@ -26,6 +26,29 @@ Bearer token authentication
 .. autoclass:: BearerToken
 
 
+Request signing
+---------------
+
+.. autoclass:: RequestSigningMiddleware
+
+   **Signature in the URL**
+
+   Some APIs take the signature as the last query parameter.
+   :meth:`yarl.URL.extend_query` adds it without changing how the rest of the
+   query is encoded:
+
+   .. literalinclude:: code/api.py
+      :pyobject: request_signing_usage
+      :lines: 2-
+      :dedent:
+
+   The server sees the whole URL. If it redirects to one with the same query,
+   the old signature is part of it, even if the redirect goes to another origin.
+
+   Do not combine such a signature with :class:`DigestAuthMiddleware`, which has
+   to know the final URL before it is signed.
+
+
 Rate limiting
 -------------
 
