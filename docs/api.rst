@@ -12,6 +12,14 @@ Digest authentication
 .. autoclass:: DigestAuthMiddleware
 
 
+Bearer token authentication
+---------------------------
+
+.. autoclass:: BearerAuthMiddleware
+
+.. autoclass:: BearerToken
+
+
 Rate limiting
 -------------
 
