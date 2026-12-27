@@ -47,7 +47,9 @@ async def _read_body(request: ClientRequest) -> bytes:
     await payload.write(collector)  # type: ignore[arg-type]
     # aiohttp sends no more than this, whatever the size of the body.
     length = request.headers.get(hdrs.CONTENT_LENGTH)
-    body = bytes(collector.body[: None if length is None else int(length)])
+    limit = None if length is None else int(length)
+    # The view saves a second copy of the body.
+    body = bytes(memoryview(collector.body)[:limit])
     if not isinstance(payload, BytesPayload):
         # A pipe or a generator can only be read once. BytesIO is sent in chunks,
         # and unlike bytes it does not cause a warning when it is large.
