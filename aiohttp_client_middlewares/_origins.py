@@ -19,16 +19,21 @@ def _parse_origin(value: str | URL) -> str:
     return str(origin)
 
 
-def parse_origins(origins: Iterable[str | URL]) -> frozenset[str]:
-    """Return the normalized *origins*, to look up ``str(url.origin())`` in.
+class Origins:
+    """A set of origins, to check with ``in`` whether a URL has one of them.
 
     :raises TypeError: if ``origins`` is a single string or URL.
     :raises ValueError: if ``origins`` is empty or has an item that is not an
         origin.
     """
-    if isinstance(origins, (str, URL)):
-        raise TypeError("origins must be an iterable of origins, not a single one")
-    parsed = frozenset(_parse_origin(origin) for origin in origins)
-    if not parsed:
-        raise ValueError("origins must not be empty")
-    return parsed
+
+    def __init__(self, origins: Iterable[str | URL]) -> None:
+        if isinstance(origins, (str, URL)):
+            raise TypeError("origins must be an iterable of origins, not a single one")
+        self._origins = frozenset(_parse_origin(origin) for origin in origins)
+        if not self._origins:
+            raise ValueError("origins must not be empty")
+
+    def __contains__(self, url: URL) -> bool:
+        """Whether the scheme, host and port of *url* match one of the origins."""
+        return str(url.origin()) in self._origins

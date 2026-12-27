@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from aiohttp import ClientHandlerType, ClientRequest, ClientResponse, hdrs
 from yarl import URL
 
-from ._origins import parse_origins
+from ._origins import Origins
 
 
 class BasicAuthMiddleware:
@@ -55,7 +55,7 @@ class BasicAuthMiddleware:
                 raise TypeError(f"{name} must be a string, got {type(value).__name__}")
         if ":" in login:
             raise ValueError("login must not have a colon")
-        self._origins = parse_origins(origins)
+        self._origins = Origins(origins)
         credentials = base64.b64encode(f"{login}:{password}".encode())
         self._header = f"Basic {credentials.decode()}"
 
@@ -65,6 +65,6 @@ class BasicAuthMiddleware:
         handler: ClientHandlerType,
     ) -> ClientResponse:
         """Send the request, with the credentials if its origin is listed."""
-        if str(request.url.origin()) in self._origins:
+        if request.url in self._origins:
             request.headers[hdrs.AUTHORIZATION] = self._header
         return await handler(request)

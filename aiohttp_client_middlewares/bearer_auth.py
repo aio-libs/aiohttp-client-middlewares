@@ -29,7 +29,7 @@ from aiohttp import (
 )
 from yarl import URL
 
-from ._origins import parse_origins
+from ._origins import Origins
 
 # The fetches that the current context is part of. Their own requests must not
 # wait for the token that they are fetching.
@@ -197,7 +197,7 @@ class BearerAuthMiddleware:
         origins: Iterable[str | URL],
         leeway: float = 30.0,
     ) -> None:
-        self._origins = parse_origins(origins)
+        self._origins = Origins(origins)
         if not math.isfinite(leeway) or leeway < 0:
             raise ValueError(f"leeway must be a finite number >= 0, got {leeway!r}")
         self._fetch_token = fetch_token
@@ -276,7 +276,7 @@ class BearerAuthMiddleware:
         """Send the request with a token, replacing a rejected one once."""
         fetch = _FETCHES.get().get(self)
         is_token_request = fetch is not None and not fetch.done()
-        if is_token_request or str(request.url.origin()) not in self._origins:
+        if is_token_request or request.url not in self._origins:
             return await handler(request)
 
         stored = self._token
