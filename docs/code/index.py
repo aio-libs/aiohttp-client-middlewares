@@ -3,6 +3,7 @@
 from aiohttp import ClientSession
 
 from aiohttp_client_middlewares import (
+    BasicAuthMiddleware,
     BearerAuthMiddleware,
     BearerToken,
     DigestAuthMiddleware,
@@ -16,6 +17,16 @@ async def digest_auth_example() -> None:
     async with ClientSession(middlewares=(digest_auth,)) as session:
         url = "https://httpbin.org/digest-auth/auth/user/secret"
         async with session.get(url) as resp:
+            resp.raise_for_status()
+            print(await resp.json())
+
+
+async def basic_auth_example() -> None:
+    basic_auth = BasicAuthMiddleware(
+        "user", "secret", origins=["https://api.example.com"]
+    )
+    async with ClientSession(middlewares=(basic_auth,)) as session:
+        async with session.get("https://api.example.com/items") as resp:
             resp.raise_for_status()
             print(await resp.json())
 

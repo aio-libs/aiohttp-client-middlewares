@@ -12,6 +12,12 @@ Digest authentication
 .. autoclass:: DigestAuthMiddleware
 
 
+Basic authentication
+--------------------
+
+.. autoclass:: BasicAuthMiddleware
+
+
 Bearer token authentication
 ---------------------------
 

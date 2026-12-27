@@ -1,0 +1,3 @@
+Added :class:`~aiohttp_client_middlewares.BasicAuthMiddleware`, which sends
+basic authentication credentials to a list of origins only
+-- by :user:`rodrigobnogueira`.

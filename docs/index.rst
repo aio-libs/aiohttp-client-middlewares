@@ -8,6 +8,8 @@ This package collects ready-to-use middlewares for
 
 - :class:`~aiohttp_client_middlewares.DigestAuthMiddleware` -- HTTP Digest
   authentication.
+- :class:`~aiohttp_client_middlewares.BasicAuthMiddleware` -- basic
+  authentication for a list of origins.
 - :class:`~aiohttp_client_middlewares.BearerAuthMiddleware` -- bearer token
   authentication with automatic token refresh.
 - :class:`~aiohttp_client_middlewares.RateLimitMiddleware` -- client-side
@@ -30,6 +32,13 @@ argument. HTTP Digest authentication:
 
 .. literalinclude:: code/index.py
    :pyobject: digest_auth_example
+   :lines: 2-
+   :dedent:
+
+Basic authentication, limited to the origins that may see the password:
+
+.. literalinclude:: code/index.py
+   :pyobject: basic_auth_example
    :lines: 2-
    :dedent:
 
